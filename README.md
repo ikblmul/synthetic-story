@@ -458,7 +458,7 @@ The LLM client retries up to 2 times (3 tries) on a network error, HTTP 429 and 
 
 ## Persistence and data safety
 
-The agent keeps the graph in memory. One SQLite database, `GOAGENT_DATA_DIR/goagent.db`, makes it durable. SQLite also writes `goagent.db-wal` and `goagent.db-shm` next to it. The agent does not use its own log or snapshot files.
+The agent keeps the graph in memory. One SQLite database, `GOAGENT_DATA_DIR/goagent.db`, makes it durable. SQLite also writes `goagent.db-wal` next to it. With `locking_mode=EXCLUSIVE` it does not create `goagent.db-shm` (checked: only goagent.db and goagent.db-wal exist while open, both 0640). The agent does not use its own log or snapshot files.
 
 What the agent does to protect data:
 

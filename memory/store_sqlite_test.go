@@ -418,3 +418,18 @@ func TestDriverAndLegacyNamesOnlyInStore(t *testing.T) {
 	})
 	must(t, err)
 }
+
+// R1: goagent.db and goagent.db-wal are created with mode 0o640.
+func TestDBFilesCreatedWith0640(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := mustOpen(t, dir)
+	must(t, s.Commit(sampleOps()))
+	for _, name := range []string{dbFileName, dbFileName + "-wal"} {
+		fi, err := os.Stat(filepath.Join(dir, name))
+		must(t, err)
+		if got := fi.Mode().Perm(); got != 0o640 {
+			t.Errorf("%s mode = %o, want 640", name, got)
+		}
+	}
+	must(t, s.Close())
+}

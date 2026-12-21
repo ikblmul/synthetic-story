@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -89,7 +91,26 @@ func warnLegacyFiles(dir string) {
 }
 
 func (s *Store) open() error {
-	db, err := sql.Open("sqlite", s.path)
+	if strings.ContainsAny(s.path, "?#%") {
+		return fmt.Errorf("open %s: path must not contain ?, # or %%", s.path)
+	}
+	if err := s.createFile(); err != nil {
+		return err
+	}
+	sync := "NORMAL"
+	if s.fsync {
+		sync = "FULL"
+	}
+	// The DSN pragmas run on every new connection. journal_mode is not among them:
+	// setWAL sets it only after the file checks, so a refused foreign file is not changed.
+	// locking_mode=EXCLUSIVE: the file lock is taken by the first read and kept until Close.
+	pragmas := url.Values{"_pragma": {
+		"busy_timeout(5000)",
+		"locking_mode(EXCLUSIVE)",
+		"synchronous(" + sync + ")",
+		"secure_delete(ON)",
+	}}
+	db, err := sql.Open("sqlite", s.path+"?"+pragmas.Encode())
 	if err != nil {
 		return fmt.Errorf("open %s: %w", s.path, err)
 	}
@@ -107,6 +128,31 @@ func (s *Store) open() error {
 	return nil
 }
 
+// createFile creates the database file with mode 0o640 if it does not exist yet. An existing file is not touched.
+// SQLite then keeps that mode for goagent.db-wal.
+func (s *Store) createFile() error {
+	if _, err := os.Stat(s.path); err == nil {
+		return nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("stat %s: %w", s.path, err)
+	}
+	f, err := os.OpenFile(s.path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o640)
+	if err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return nil
+		}
+		return fmt.Errorf("create %s: %w", s.path, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("create %s: %w", s.path, err)
+	}
+	// The umask may have removed bits from 0o640.
+	if err := os.Chmod(s.path, 0o640); err != nil {
+		return fmt.Errorf("chmod %s: %w", s.path, err)
+	}
+	return nil
+}
+
 // openErr maps a SQLite busy or locked error to ErrLocked.
 func (s *Store) openErr(err error) error {
 	var coder interface{ Code() int }
@@ -119,23 +165,7 @@ func (s *Store) openErr(err error) error {
 }
 
 func (s *Store) setup() error {
-	sync := "NORMAL"
-	if s.fsync {
-		sync = "FULL"
-	}
-	// locking_mode is set first, so the file lock is taken by the first read and kept until Close.
-	pragmas := []string{
-		"PRAGMA busy_timeout=5000",
-		"PRAGMA locking_mode=EXCLUSIVE",
-		"PRAGMA journal_mode=WAL",
-		"PRAGMA synchronous=" + sync,
-		"PRAGMA secure_delete=ON",
-	}
-	for _, p := range pragmas {
-		if _, err := s.db.Exec(p); err != nil {
-			return s.openErr(err)
-		}
-	}
+	// Read-only checks first. The file is not written before they pass.
 	if err := s.quickCheck(); err != nil {
 		return err
 	}
@@ -149,14 +179,33 @@ func (s *Store) setup() error {
 	}
 	switch {
 	case ver == 0 && tables == 0:
+		if err := s.setWAL(); err != nil {
+			return err
+		}
 		return s.createSchema()
 	case ver == schemaVersion:
+		if err := s.setWAL(); err != nil {
+			return err
+		}
 		return s.load()
 	case ver == 0:
 		return fmt.Errorf("%s has tables but user_version 0: not a goagent database; file left unchanged", s.path)
 	default:
 		return fmt.Errorf("%s: user_version %d is not supported (want %d); file left unchanged", s.path, ver, schemaVersion)
 	}
+}
+
+// setWAL switches the database to WAL and fails unless SQLite reports "wal".
+// It is called only for a new database or one with user_version == schemaVersion.
+func (s *Store) setWAL() error {
+	var mode string
+	if err := s.db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode); err != nil {
+		return s.openErr(err)
+	}
+	if mode != "wal" {
+		return fmt.Errorf("%s: journal_mode is %q, want wal", s.path, mode)
+	}
+	return nil
 }
 
 func (s *Store) quickCheck() error {
