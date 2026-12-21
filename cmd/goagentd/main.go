@@ -49,6 +49,10 @@ func run() int {
 		emb = memory.NewOpenAIEmbedder(cfg)
 	}
 	agent, err := memory.Open(cfg, memory.NewOpenAIClient(cfg), emb)
+	if errors.Is(err, memory.ErrLocked) {
+		log.Printf("open memory: another process uses this data dir; stop it first: %v", err)
+		return 1
+	}
 	if err != nil {
 		log.Printf("open memory: %v", err)
 		return 1

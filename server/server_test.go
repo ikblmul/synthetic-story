@@ -323,3 +323,20 @@ func texts(t *testing.T, r reply) string {
 	}
 	return strings.Join(out, " | ")
 }
+
+// AC-S20: after a write, /v1/stats has db_bytes above 0 and no wal_bytes or last_snapshot.
+func TestStatsReportsDBBytesNotWAL(t *testing.T) {
+	h, _ := newTestServer(t, scriptedLLM(nil), "", 1<<20)
+	do(t, h, http.MethodPost, "/v1/ingest", "", `{"scope":"s","text":"Alice works at Acme.","mode":"sync"}`).wantCode(t, http.StatusOK)
+	r := do(t, h, http.MethodGet, "/v1/stats?scope=s", "", "")
+	r.wantCode(t, http.StatusOK)
+	m := r.obj(t)
+	if v, ok := m["db_bytes"].(float64); !ok || v <= 0 {
+		t.Errorf("db_bytes = %v, want a number above 0", m["db_bytes"])
+	}
+	for _, k := range []string{"wal_bytes", "last_snapshot"} {
+		if _, ok := m[k]; ok {
+			t.Errorf("stats has %q, want it removed", k)
+		}
+	}
+}

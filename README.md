@@ -18,6 +18,7 @@ go install github.com/ikblmul/synthetic-story/cmd/goagentd@latest
 - [Use it as a Go library](#use-it-as-a-go-library)
 - [Configuration](#configuration)
 - [Persistence and data safety](#persistence-and-data-safety)
+- [Upgrading from v0.1.0](#upgrading-from-v010)
 - [Research credits](#research-credits)
 - [Testing](#testing)
 - [Limitations](#limitations)
@@ -27,8 +28,8 @@ go install github.com/ikblmul/synthetic-story/cmd/goagentd@latest
 
 Most memory systems for agents need extra services: a vector database, a graph database, or both. synthetic-story needs none of them.
 
-- **Zero dependencies.** The module uses the Go standard library only. `go.mod` has no `require` line.
-- **No database.** The knowledge graph lives in memory. A write-ahead log (WAL) and a snapshot on disk make it durable.
+- **Few dependencies.** The module uses the Go standard library and one pure Go SQLite driver (`modernc.org/sqlite`). No cgo, no database server.
+- **One file database.** The knowledge graph lives in memory. One SQLite file (`goagent.db`) on disk makes it durable.
 - **Facts change over time.** When a new fact replaces an old one, the old fact gets an end date. It stays in the graph as history.
 - **Raw text is kept.** Each fact links to the episode (the original text) that produced it.
 - **Works offline in tests.** The package includes a fake LLM and a fake embedder, so the test suite needs no network.
@@ -48,7 +49,7 @@ Most memory systems for agents need extra services: a vector database, a graph d
 - Sync and async ingest. Async ingest returns at once and a worker pool does the extraction.
 - Scopes: one process can hold many users, sessions or agents. Scopes never see each other's data.
 - Background consolidation: retry failed episodes, archive old episodes, mark stale facts, prune history, delete orphan entities.
-- Forget endpoints for entity, episode and scope. Each delete rewrites the snapshot, so the data also leaves the disk files.
+- Forget endpoints for entity, episode and scope. Each delete checkpoints the database, so the data also leaves the database files.
 - Optional shared bearer token for the HTTP API.
 - Input limits against oversized or poisoned input. The extraction prompt tells the LLM to treat the text as data, not as instructions.
 
@@ -69,8 +70,8 @@ Most memory systems for agents need extra services: a vector database, a graph d
                    |                                          |            |
                    v                                          v            v
             +--------------+                        +-------------------------+
-            | WAL+snapshot |<-----------------------|  PPR retrieval          |
-            |  on disk     |      touch (access)    |  seeds -> subgraph ->   |
+            |    SQLite    |<-----------------------|  PPR retrieval          |
+            |  goagent.db  |      touch (access)    |  seeds -> subgraph ->   |
             +--------------+                        |  rank facts + episodes  |
                                                     +------------+------------+
                                                                  |
@@ -105,7 +106,7 @@ Most memory systems for agents need extra services: a vector database, a graph d
 |  CONSOLIDATION (background, or POST /v1/consolidate)                     |
 |    retry failed episodes -> archive oldest episode text (MAX_EPISODES)   |
 |    -> mark stale facts -> prune old history -> delete orphan entities    |
-|    -> write snapshot                                                     |
+|    -> checkpoint the database                                            |
 +-------------------------------------------------------------------------+
 ```
 
@@ -116,7 +117,7 @@ Most memory systems for agents need extra services: a vector database, a graph d
 3. The agent merges each entity into the graph. It matches by normalized name or alias. With embeddings on, it also matches by cosine similarity of at least 0.92.
 4. The agent adds each fact as an edge. A fact that already exists is reinforced: the new episode joins its `sources`.
 5. A second LLM call, the conflict check, runs only when the subject already has other valid facts. The LLM returns the IDs of old facts that can no longer be true.
-6. The agent applies all changes in one WAL batch and sets the episode to `done`.
+6. The agent applies all changes in one SQLite transaction and sets the episode to `done`.
 
 If the extraction fails, the episode gets the status `failed` and the call returns `llm_error`. The episode stays stored. Consolidation retries it, up to 3 attempts.
 If the conflict call fails, the ingest still succeeds. The agent logs the error and skips the invalidation.
@@ -174,7 +175,7 @@ goagentd
 ### Optional settings
 
 ```sh
-export GOAGENT_DATA_DIR=./data          # where wal.jsonl and snapshot.json live
+export GOAGENT_DATA_DIR=./data          # where goagent.db lives
 export GOAGENT_AUTH_TOKEN=change-me     # require "Authorization: Bearer change-me"
 export GOAGENT_ADDR=127.0.0.1:8080      # listen address
 export LLM_JSON_MODE=true               # send response_format json_object on extract and conflict calls
@@ -306,7 +307,7 @@ curl "http://127.0.0.1:8080/v1/stats?scope=user-42"
 curl http://127.0.0.1:8080/healthz
 ```
 
-`/v1/stats` returns counts of entities, episodes (by status), valid and invalid edges, scopes, queue length, WAL bytes, the last snapshot time, `embeddings_on` and `degraded`. An empty `scope` counts all scopes.
+`/v1/stats` returns counts of entities, episodes (by status), valid and invalid edges, scopes, queue length, `db_bytes` (size of `goagent.db` plus `goagent.db-wal`), `embeddings_on` and `degraded`. An empty `scope` counts all scopes.
 `/healthz` needs no token. It returns 200 `{"status":"ok"}`, or 503 `{"status":"degraded","detail":"..."}`.
 
 ### Errors
@@ -322,7 +323,7 @@ Every error has this shape: `{"error":{"code":"<code>","message":"<text>"}}`.
 | 413 | `too_large` | The HTTP body is larger than `MAX_BODY_BYTES`. |
 | 429 | `queue_full` | The async queue is full. The episode is not stored. |
 | 502 | `llm_error` | The LLM call failed or returned unusable output. |
-| 503 | `degraded` | A WAL write failed earlier. Writes stop. Reads still work. |
+| 503 | `degraded` | A database write failed earlier. Writes stop. Reads still work. |
 | 500 | `internal` | Other error. Details go to the server log. |
 
 ## Use it as a Go library
@@ -406,7 +407,7 @@ You can also write your own `LLM` (one method, `Chat`) or `Embedder` (one method
 | Method | Purpose |
 |---|---|
 | `Open(cfg, llm, emb) (*Agent, error)` | Recover from disk and start the workers. |
-| `(*Agent).Close() error` | Stop the workers (wait up to 10 s), write a snapshot, close the files. Safe to call twice. |
+| `(*Agent).Close() error` | Stop the workers (wait up to 10 s), checkpoint the database, close it. Safe to call twice. |
 | `Ingest(ctx, IngestRequest) (IngestResult, error)` | Store text and extract facts. |
 | `Ask(ctx, AskRequest) (AskResult, error)` | Search, then answer with one LLM call. |
 | `Search(ctx, SearchRequest) (SearchResult, error)` | Search without an LLM call. |
@@ -431,7 +432,7 @@ Set these environment variables for `goagentd`. The `memory` package reads them 
 |---|---|---|
 | `GOAGENT_ADDR` | `127.0.0.1:8080`, or `:8080` if `GOAGENT_AUTH_TOKEN` is set | Listen address (server only). |
 | `GOAGENT_AUTH_TOKEN` | empty | If set, every route except `GET /healthz` needs `Authorization: Bearer <token>` (server only). |
-| `GOAGENT_DATA_DIR` | `./data` | Directory for `snapshot.json` and `wal.jsonl`. Created if missing. |
+| `GOAGENT_DATA_DIR` | `./data` | Directory for `goagent.db`. Created if missing. Only one process may use it at a time. |
 | `LLM_BASE_URL` | `https://api.openai.com/v1` | Base URL. The client adds `/chat/completions`. |
 | `LLM_API_KEY` | empty | Sent as `Authorization: Bearer`. No header if empty. |
 | `LLM_MODEL` | none | **Required.** Model name. |
@@ -444,8 +445,7 @@ Set these environment variables for `goagentd`. The `memory` package reads them 
 | `MAX_TEXT_CHARS` | `8000` | Largest ingest `text`, in characters. |
 | `ASYNC_WORKERS` | `2` | Workers for `mode: async`. |
 | `ASYNC_QUEUE` | `256` | Async queue size. A full queue gives 429. |
-| `SNAPSHOT_EVERY` | `1000` | Write a snapshot after this many WAL batches. |
-| `FSYNC` | `true` | Call `Sync` after each WAL append. |
+| `FSYNC` | `true` | `true` sets SQLite `synchronous=FULL`. `false` sets `NORMAL`: a power loss may drop the last transactions, but the database is not corrupted. |
 | `CONSOLIDATE_INTERVAL` | `10m` | Period of the background job. `0` turns it off. |
 | `MAX_EPISODES` | `10000` | Number of episodes that keep their text. |
 | `STALE_DAYS` | `0` | Turns on the stale rule when above 0. See below. |
@@ -458,25 +458,37 @@ The LLM client retries up to 2 times (3 tries) on a network error, HTTP 429 and 
 
 ## Persistence and data safety
 
-The agent keeps the graph in memory. Two files in `GOAGENT_DATA_DIR` make it durable:
-
-- `wal.jsonl`: an append-only log. Each line is one atomic batch of changes.
-- `snapshot.json`: the full graph. The agent writes it to a temporary file, syncs it and renames it. Then it starts a new, empty WAL.
+The agent keeps the graph in memory. One SQLite database, `GOAGENT_DATA_DIR/goagent.db`, makes it durable. SQLite also writes `goagent.db-wal` and `goagent.db-shm` next to it. The agent does not use its own log or snapshot files.
 
 What the agent does to protect data:
 
-- **Raw text first.** An episode is written to the WAL before any LLM call. If the process stops during extraction, recovery puts the `pending` episode back in the queue.
-- **Fsync by default.** `FSYNC=true` syncs the WAL after each append. Set `FSYNC=false` to trade durability for speed.
-- **Crash recovery.** On start, the agent loads the snapshot, then replays WAL lines newer than the snapshot. It cuts an incomplete last line and goes on. A bad line in the middle of the WAL is an error. The agent does not guess.
-- **Degraded mode.** If a WAL write fails, the agent stops all writes and returns 503 `degraded`. Reads still work. `/healthz` returns 503.
-- **Snapshots** run after every `SNAPSHOT_EVERY` WAL batches, on `Close`, after every delete and after every consolidation.
-- **Forget.** A delete removes the data from every index, writes a new snapshot and so removes it from `wal.jsonl` and `snapshot.json`. The data remains in the files only if it appears in the text of an episode you keep. The agent does not erase disk blocks.
+- **Raw text first.** An episode is written to the database before any LLM call. If the process stops during extraction, recovery puts the `pending` episode back in the queue.
+- **One transaction per batch.** Each batch of changes is one SQLite transaction. A batch is saved in full or not at all.
+- **Fsync by default.** `FSYNC=true` sets `synchronous=FULL`. `FSYNC=false` sets `NORMAL`. A power loss may drop the last transactions. The database is not corrupted.
+- **Crash recovery.** On start, the agent runs `PRAGMA quick_check` and loads all rows. Every transaction that returned before a crash is kept, also after `kill -9`.
+- **Bad files are refused.** A file that is not SQLite, or is corrupt, makes `Open` fail. The agent does not replace it and does not change it.
+- **One process per data directory.** The agent holds an exclusive lock on `goagent.db` until it closes. A second process, or a second open in the same process, fails with `ErrLocked`. `Close` or a crash releases the lock.
+- **Degraded mode.** If a write fails, its transaction is rolled back. The agent stops all writes and returns 503 `degraded`. Reads still work. `/healthz` returns 503. Changes that were not saved stay in memory until restart.
+- **Checkpoints** run on `Close`, after every delete and after every consolidation. A checkpoint moves the WAL into `goagent.db` and empties `goagent.db-wal`.
+- **Forget.** A delete removes the data from every index and from the database. With `secure_delete` on, SQLite overwrites deleted content. The agent does not erase disk blocks beyond that.
 - **Scopes.** Facts in one scope never appear in another scope.
 - **Input limits.** See `MAX_BODY_BYTES`, `MAX_TEXT_CHARS`, and the limits on metadata, names and extraction output. The extraction prompt marks the user text as data.
 
-Stop the server with SIGINT or SIGTERM. It finishes in-flight requests (up to 15 seconds), then closes the agent, which writes a final snapshot.
+Stop the server with SIGINT or SIGTERM. It finishes in-flight requests (up to 15 seconds), then closes the agent, which checkpoints the database.
 
 The project has no PII detection. The only privacy controls are scopes, the forget endpoints and the input limits. The LLM host you choose receives the text you ingest and the questions you ask.
+
+## Upgrading from v0.1.0
+
+v0.2.0 replaces the file store (`wal.jsonl` and `snapshot.json`) with SQLite. v0.2.0 does not read v0.1.0 data.
+
+Breaking changes:
+
+- **No migration.** Old data is not read and not moved. If `wal.jsonl` or `snapshot.json` exist in `GOAGENT_DATA_DIR`, the agent logs one warning that names them and ignores them. It never changes or deletes them.
+- **Old files stay until you delete them.** Delete `wal.jsonl` and `snapshot.json` yourself, when they hold data you want to forget.
+- **`SNAPSHOT_EVERY` is removed.** If it is set, the agent logs a warning. It is not an error.
+- **`/v1/stats`:** `wal_bytes` is replaced by `db_bytes` (size of `goagent.db` plus `goagent.db-wal`). `last_snapshot` is removed.
+- **The database is locked while the agent runs.** Stop the agent before you open `goagent.db` with the `sqlite3` CLI.
 
 ## Research credits
 
@@ -506,20 +518,20 @@ go test -race ./...
 go vet ./...
 ```
 
-The tests cover recovery after a cut WAL line, entity merge, contradiction handling, PPR ranking, consolidation, forget (including a scan of the disk files for deleted names), concurrent ingest of the same entity, and the HTTP routes.
+The tests cover crash without `Close`, the lock (in one process and across processes), corrupt and legacy files, recovery, entity merge, contradiction handling, PPR ranking, consolidation, forget (including a scan of `goagent.db` and `goagent.db-wal` for deleted names), concurrent ingest of the same entity, and the HTTP routes.
 
 The repository includes no benchmark results. No number in this README comes from a benchmark of synthetic-story.
 
 ## Limitations
 
-- **One process per data directory.** No file lock exists. Two processes on one directory can corrupt the data.
+- **One process per data directory.** The agent locks `goagent.db` while it runs. A second process does not start (`ErrLocked`). The `sqlite3` CLI cannot read the database while the agent runs.
 - **Untested tuning values.** The weights, thresholds, half-life and limits are starting points. No test or benchmark shows they are best. Tune them on your own data.
 - **Quality depends on your LLM.** Extraction and conflict checks are LLM calls. A weak model gives weak facts. An episode with unusable output becomes `failed` and the ingest returns 502.
 - **A failed conflict check keeps the old fact valid.** The agent stores the new fact and skips the invalidation.
 - **Duplicate entities.** Without embeddings, "Acme" and "Acme Inc" stay two entities. No job merges duplicates later.
-- **Memory size.** The whole graph lives in RAM. The embedding search is a scan over entities of the scope. Embedding vectors also go into the WAL and snapshot, so lines can be large.
+- **Memory size.** The whole graph lives in RAM. The embedding search is a scan over entities of the scope. Embedding vectors are stored in `goagent.db` as BLOBs.
 - **No PII policy.** See [Persistence and data safety](#persistence-and-data-safety).
-- **No secure erase.** Forget removes data from memory, the snapshot and the WAL. It does not erase disk blocks.
+- **No secure erase.** Forget removes data from memory, `goagent.db` and `goagent.db-wal`. SQLite overwrites deleted content (`secure_delete=ON`). The file system and the disk may still keep old blocks.
 - **No streaming, no TLS, no user accounts, no web UI.** The API has one optional shared bearer token.
 - **Time handling.** The agent accepts any timestamp, including far in the future or past.
 
