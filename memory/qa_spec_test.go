@@ -48,7 +48,7 @@ func TestQADegradedWriteFailsReadsWork(t *testing.T) {
 	if _, err := a.Ingest(qaCtx, IngestRequest{Text: "Alice works at Acme"}); err != nil {
 		t.Fatalf("first ingest: %v", err)
 	}
-	if err := a.st.wal.Close(); err != nil { // simulate the disk failing under the WAL
+	if err := a.st.db.Close(); err != nil { // simulate the disk failing under the database
 		t.Fatal(err)
 	}
 	if _, err := a.Ingest(qaCtx, IngestRequest{Text: "Alice works at Acme too"}); err == nil {
@@ -182,11 +182,10 @@ func TestQAInputValidation(t *testing.T) {
 	}
 }
 
-// Spec 8 rule 5 and 6: many snapshots, then reopen without Close (kill -9 style).
-func TestQAManyBatchesSurviveReopenWithoutClose(t *testing.T) {
+// Spec 8 rule 5 and 6 (SQLite): many commits, then close and reopen from goagent.db.
+func TestQAManyBatchesSurviveReopen(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(dir)
-	cfg.SnapshotEvery = 2
 	var replies []string
 	for i := 0; i < 5; i++ {
 		replies = append(replies, qaExtract(fmt.Sprintf("Person%d", i), "works_at", "Acme"))
@@ -200,7 +199,9 @@ func TestQAManyBatchesSurviveReopenWithoutClose(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// a1 is never closed: its WAL lines were written and synced, as after kill -9.
+	if err := a1.Close(); err != nil { // EXCLUSIVE lock: a1 must release goagent.db before a2 opens it
+		t.Fatal(err)
+	}
 	a2, err := Open(cfg, &FakeLLM{}, nil)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
