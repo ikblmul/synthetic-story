@@ -1,0 +1,12 @@
+# Runtime data
+data/
+wal.jsonl
+snapshot.json
+*.tmp
+
+# Binaries and test output
+/goagentd
+/bin/
+*.exe
+*.test
+*.out
