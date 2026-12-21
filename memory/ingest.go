@@ -20,7 +20,7 @@ var errEpisodeGone = errors.New("episode is gone")
 // errSkipped means the job is not needed: the episode is done, or another job holds it.
 var errSkipped = errors.New("episode needs no work")
 
-// writeBatch applies ops to the graph as it builds them, then keeps them for one WAL line.
+// writeBatch applies ops to the graph as it builds them, then keeps them for one transaction.
 type writeBatch struct {
 	g   *Graph
 	st  *Store // degraded when an op fails after earlier ops were applied

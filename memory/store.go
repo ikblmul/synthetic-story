@@ -1,185 +1,348 @@
 package memory
 
 import (
-	"bufio"
+	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"strconv"
+	"strings"
 	"time"
+
+	_ "modernc.org/sqlite" // the only import of the driver (spec 3.10)
 )
 
 const (
-	walFileName     = "wal.jsonl"
-	snapshotName    = "snapshot.json"
-	snapshotTmpName = "snapshot.json.tmp"
-	snapshotVersion = 1
-	maxWALLine      = 64 << 20
+	dbFileName     = "goagent.db"
+	schemaVersion  = 1
+	legacyWALName  = "wal.jsonl"
+	legacySnapName = "snapshot.json"
 )
 
-type walRecord struct {
-	Seq uint64 `json:"seq"`
-	Ops []Op   `json:"ops"`
+var schemaSQL = []string{
+	`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+	`CREATE TABLE entities (
+		id TEXT PRIMARY KEY, scope TEXT NOT NULL, name TEXT NOT NULL, norm_name TEXT NOT NULL,
+		type TEXT NOT NULL, aliases TEXT NOT NULL, description TEXT NOT NULL, vec BLOB,
+		created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+	`CREATE INDEX entities_scope_norm ON entities (scope, norm_name)`,
+	`CREATE TABLE episodes (
+		id TEXT PRIMARY KEY, scope TEXT NOT NULL, text TEXT NOT NULL, role TEXT NOT NULL,
+		source TEXT NOT NULL, metadata TEXT NOT NULL, time TEXT NOT NULL, status TEXT NOT NULL,
+		error TEXT NOT NULL, attempts INTEGER NOT NULL, archived INTEGER NOT NULL,
+		entities TEXT NOT NULL, descs TEXT NOT NULL, created_at TEXT NOT NULL)`,
+	`CREATE INDEX episodes_scope ON episodes (scope)`,
+	`CREATE INDEX episodes_status ON episodes (status)`,
+	`CREATE TABLE edges (
+		id TEXT PRIMARY KEY, scope TEXT NOT NULL, subject TEXT NOT NULL, predicate TEXT NOT NULL,
+		object TEXT NOT NULL, importance REAL NOT NULL, valid_from TEXT NOT NULL, valid_to TEXT,
+		invalid_reason TEXT NOT NULL, invalidated_by TEXT NOT NULL, sources TEXT NOT NULL,
+		created_at TEXT NOT NULL, last_accessed TEXT NOT NULL, access_count INTEGER NOT NULL)`,
+	`CREATE INDEX edges_scope ON edges (scope)`,
+	`CREATE INDEX edges_subject ON edges (subject)`,
+	`CREATE INDEX edges_object ON edges (object)`,
 }
 
-type snapshotFile struct {
-	Version  int       `json:"version"`
-	Seq      uint64    `json:"seq"`
-	NextID   int64     `json:"next_id"`
-	SavedAt  time.Time `json:"saved_at"`
-	Entities []Entity  `json:"entities"`
-	Episodes []Episode `json:"episodes"`
-	Edges    []Edge    `json:"edges"`
-}
-
-// Store writes the WAL and snapshots for one Graph.
-// It holds no lock: the caller must hold the graph write lock around Commit, Snapshot and Close.
+// Store keeps one Graph durable in one SQLite database (goagent.db).
+// It holds no lock of its own: the caller must hold the graph write lock around
+// Commit, Append, Checkpoint and Close.
 type Store struct {
-	dir           string
-	g             *Graph
-	now           func() time.Time
-	fsync         bool
-	snapshotEvery int
-	wal           *os.File
-	seq           uint64
-	batches       int // WAL lines since the last snapshot
-	walBytes      int64
-	lastSnapshot  time.Time
-	degraded      bool
+	path     string
+	db       *sql.DB
+	g        *Graph
+	fsync    bool
+	degraded bool
+	closed   bool
 }
 
-// OpenStore loads the snapshot and replays the WAL from cfg.DataDir.
-// It returns the store and the recovered graph.
+// OpenStore opens or creates cfg.DataDir/goagent.db, checks it and loads the graph.
+// A second open of the same dir returns an error that wraps ErrLocked.
 func OpenStore(cfg Config) (*Store, *Graph, error) {
-	now := cfg.Now
-	if now == nil {
-		now = time.Now
-	}
 	if err := os.MkdirAll(cfg.DataDir, 0o750); err != nil {
 		return nil, nil, fmt.Errorf("create data dir: %w", err)
 	}
-	s := &Store{
-		dir:           cfg.DataDir,
-		g:             NewGraph(),
-		now:           now,
-		fsync:         cfg.Fsync,
-		snapshotEvery: cfg.SnapshotEvery,
-	}
-	if err := s.loadSnapshot(); err != nil {
+	warnLegacyFiles(cfg.DataDir)
+	s := &Store{path: filepath.Join(cfg.DataDir, dbFileName), g: NewGraph(), fsync: cfg.Fsync}
+	if err := s.open(); err != nil {
 		return nil, nil, err
 	}
-	if err := s.replayWAL(); err != nil {
-		return nil, nil, err
-	}
-	f, err := os.OpenFile(s.path(walFileName), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
-	if err != nil {
-		return nil, nil, fmt.Errorf("open wal: %w", err)
-	}
-	s.wal = f
 	return s, s.g, nil
 }
 
-func (s *Store) path(name string) string { return filepath.Join(s.dir, name) }
+// warnLegacyFiles logs one warning if files of the v0.1.0 store exist. They are never read or changed.
+func warnLegacyFiles(dir string) {
+	var found []string
+	for _, name := range []string{legacyWALName, legacySnapName} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+			found = append(found, name)
+		}
+	}
+	if len(found) > 0 {
+		log.Printf("memory: ignoring old files %s in %s: v0.2.0 reads %s only; old data is not migrated",
+			strings.Join(found, ", "), dir, dbFileName)
+	}
+}
 
-func (s *Store) loadSnapshot() error {
-	err := os.Remove(s.path(snapshotTmpName))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove stale snapshot tmp: %w", err)
-	}
-	data, err := os.ReadFile(s.path(snapshotName))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
+func (s *Store) open() error {
+	db, err := sql.Open("sqlite", s.path)
 	if err != nil {
-		return fmt.Errorf("read snapshot: %w", err)
+		return fmt.Errorf("open %s: %w", s.path, err)
 	}
-	var sf snapshotFile
-	if err := json.Unmarshal(data, &sf); err != nil {
-		return fmt.Errorf("parse snapshot: %w", err)
+	// One connection: the agent's lock is the only writer, and EXCLUSIVE locking keeps the file to us.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxIdleTime(0)
+	db.SetConnMaxLifetime(0)
+	s.db = db
+	if err := s.setup(); err != nil {
+		_ = db.Close()
+		s.db = nil
+		return err
 	}
-	if sf.Version != snapshotVersion {
-		return fmt.Errorf("snapshot version %d not supported", sf.Version)
-	}
-	for i := range sf.Entities {
-		if err := s.g.apply(Op{T: OpEntity, Entity: &sf.Entities[i]}); err != nil {
-			return fmt.Errorf("load snapshot entity: %w", err)
-		}
-	}
-	for i := range sf.Episodes {
-		if err := s.g.apply(Op{T: OpEpisode, Episode: &sf.Episodes[i]}); err != nil {
-			return fmt.Errorf("load snapshot episode: %w", err)
-		}
-	}
-	for i := range sf.Edges {
-		if err := s.g.apply(Op{T: OpEdge, Edge: &sf.Edges[i]}); err != nil {
-			return fmt.Errorf("load snapshot edge: %w", err)
-		}
-	}
-	if sf.NextID > s.g.nextID {
-		s.g.nextID = sf.NextID
-	}
-	s.seq = sf.Seq
-	s.lastSnapshot = sf.SavedAt
 	return nil
 }
 
-// replayWAL applies WAL lines newer than the snapshot. A torn last line is cut off.
-func (s *Store) replayWAL() error {
-	path := s.path(walFileName)
-	f, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+// openErr maps a SQLite busy or locked error to ErrLocked.
+func (s *Store) openErr(err error) error {
+	var coder interface{ Code() int }
+	if errors.As(err, &coder) {
+		if c := coder.Code() & 0xff; c == 5 || c == 6 { // SQLITE_BUSY, SQLITE_LOCKED
+			return fmt.Errorf("%w: %s is used by another goagent process", ErrLocked, s.path)
+		}
 	}
+	return fmt.Errorf("open %s: %w", s.path, err)
+}
+
+func (s *Store) setup() error {
+	sync := "NORMAL"
+	if s.fsync {
+		sync = "FULL"
+	}
+	// locking_mode is set first, so the file lock is taken by the first read and kept until Close.
+	pragmas := []string{
+		"PRAGMA busy_timeout=5000",
+		"PRAGMA locking_mode=EXCLUSIVE",
+		"PRAGMA journal_mode=WAL",
+		"PRAGMA synchronous=" + sync,
+		"PRAGMA secure_delete=ON",
+	}
+	for _, p := range pragmas {
+		if _, err := s.db.Exec(p); err != nil {
+			return s.openErr(err)
+		}
+	}
+	if err := s.quickCheck(); err != nil {
+		return err
+	}
+	var ver int
+	if err := s.db.QueryRow("PRAGMA user_version").Scan(&ver); err != nil {
+		return s.openErr(err)
+	}
+	var tables int
+	if err := s.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tables); err != nil {
+		return s.openErr(err)
+	}
+	switch {
+	case ver == 0 && tables == 0:
+		return s.createSchema()
+	case ver == schemaVersion:
+		return s.load()
+	case ver == 0:
+		return fmt.Errorf("%s has tables but user_version 0: not a goagent database; file left unchanged", s.path)
+	default:
+		return fmt.Errorf("%s: user_version %d is not supported (want %d); file left unchanged", s.path, ver, schemaVersion)
+	}
+}
+
+func (s *Store) quickCheck() error {
+	rows, err := s.db.Query("PRAGMA quick_check")
 	if err != nil {
-		return fmt.Errorf("open wal: %w", err)
+		return s.openErr(err)
 	}
-	defer f.Close()
-	r := bufio.NewReader(f)
-	var off int64
-	for {
-		start := off
-		line, err := r.ReadBytes('\n') // no size limit, unlike bufio.Scanner
-		if len(line) == 0 && errors.Is(err, io.EOF) {
-			break
+	var out []string
+	for rows.Next() {
+		var r string
+		if err := rows.Scan(&r); err != nil {
+			rows.Close()
+			return s.openErr(err)
 		}
-		if err != nil && !errors.Is(err, io.EOF) {
-			return fmt.Errorf("read wal: %w", err)
-		}
-		off += int64(len(line))
-		if len(line) > maxWALLine {
-			return fmt.Errorf("wal line at byte %d is larger than 64 MiB", start)
-		}
-		incomplete := errors.Is(err, io.EOF) // no newline: torn write
-		var rec walRecord
-		perr := json.Unmarshal(line, &rec)
-		if incomplete || perr != nil {
-			if _, peekErr := r.Peek(1); incomplete || errors.Is(peekErr, io.EOF) {
-				log.Printf("memory: wal: cutting incomplete or bad last line at byte %d", start)
-				if err := os.Truncate(path, start); err != nil {
-					return fmt.Errorf("cut wal: %w", err)
-				}
-				off = start
-				break
-			}
-			return fmt.Errorf("wal: bad line at byte %d: %v", start, perr)
-		}
-		if rec.Seq <= s.seq {
-			continue // already in the snapshot
-		}
-		for _, op := range rec.Ops {
-			if err := s.g.apply(op); err != nil {
-				return fmt.Errorf("wal seq %d: %w", rec.Seq, err)
-			}
-		}
-		s.seq = rec.Seq
-		s.batches++
+		out = append(out, r)
 	}
-	s.walBytes = off
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return s.openErr(err)
+	}
+	if len(out) != 1 || out[0] != "ok" {
+		return fmt.Errorf("%s: database is corrupt: %s; file left unchanged", s.path, strings.Join(out, "; "))
+	}
 	return nil
+}
+
+func (s *Store) createSchema() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	for _, q := range schemaSQL {
+		if _, err := tx.Exec(q); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("create schema: %w", err)
+		}
+	}
+	if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("set user_version: %w", err)
+	}
+	return tx.Commit()
+}
+
+// load reads every row in one read transaction and applies it to the graph.
+func (s *Store) load() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := loadEntities(tx, s.g); err != nil {
+		return fmt.Errorf("load entities: %w", err)
+	}
+	if err := loadEpisodes(tx, s.g); err != nil {
+		return fmt.Errorf("load episodes: %w", err)
+	}
+	if err := loadEdges(tx, s.g); err != nil {
+		return fmt.Errorf("load edges: %w", err)
+	}
+	var next string
+	err = tx.QueryRow(`SELECT value FROM meta WHERE key = 'next_id'`).Scan(&next)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+	case err != nil:
+		return fmt.Errorf("read next_id: %w", err)
+	default:
+		n, perr := strconv.ParseInt(next, 10, 64)
+		if perr != nil {
+			return fmt.Errorf("meta next_id %q: %w", next, perr)
+		}
+		if n > s.g.nextID {
+			s.g.nextID = n
+		}
+	}
+	return nil
+}
+
+func loadEntities(tx *sql.Tx, g *Graph) error {
+	rows, err := tx.Query(`SELECT id, scope, name, norm_name, type, aliases, description, vec, created_at, updated_at FROM entities ORDER BY id`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var e Entity
+		var aliases string
+		var vec []byte
+		var created, updated string
+		if err := rows.Scan(&e.ID, &e.Scope, &e.Name, &e.NormName, &e.Type, &aliases, &e.Description, &vec, &created, &updated); err != nil {
+			return err
+		}
+		if err := json.Unmarshal([]byte(aliases), &e.Aliases); err != nil {
+			return fmt.Errorf("entity %s aliases: %w", e.ID, err)
+		}
+		e.Vec = decVec(vec)
+		if e.CreatedAt, err = parseTime(created); err != nil {
+			return err
+		}
+		if e.UpdatedAt, err = parseTime(updated); err != nil {
+			return err
+		}
+		if err := g.apply(Op{T: OpEntity, Entity: &e}); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+func loadEpisodes(tx *sql.Tx, g *Graph) error {
+	rows, err := tx.Query(`SELECT id, scope, text, role, source, metadata, time, status, error, attempts, archived, entities, descs, created_at FROM episodes ORDER BY id`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ep Episode
+		var meta, ents, descs, tm, created string
+		var archived int
+		if err := rows.Scan(&ep.ID, &ep.Scope, &ep.Text, &ep.Role, &ep.Source, &meta, &tm, &ep.Status, &ep.Error,
+			&ep.Attempts, &archived, &ents, &descs, &created); err != nil {
+			return err
+		}
+		if err := json.Unmarshal([]byte(meta), &ep.Metadata); err != nil {
+			return fmt.Errorf("episode %s metadata: %w", ep.ID, err)
+		}
+		if err := json.Unmarshal([]byte(ents), &ep.Entities); err != nil {
+			return fmt.Errorf("episode %s entities: %w", ep.ID, err)
+		}
+		if err := json.Unmarshal([]byte(descs), &ep.Descs); err != nil {
+			return fmt.Errorf("episode %s descs: %w", ep.ID, err)
+		}
+		ep.Archived = archived != 0
+		if ep.Time, err = parseTime(tm); err != nil {
+			return err
+		}
+		if ep.CreatedAt, err = parseTime(created); err != nil {
+			return err
+		}
+		if err := g.apply(Op{T: OpEpisode, Episode: &ep}); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+func loadEdges(tx *sql.Tx, g *Graph) error {
+	rows, err := tx.Query(`SELECT id, scope, subject, predicate, object, importance, valid_from, valid_to, invalid_reason, invalidated_by, sources, created_at, last_accessed, access_count FROM edges ORDER BY id`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ed Edge
+		var validFrom, createdAt, lastAccessed string
+		var validTo sql.NullString
+		var sources string
+		if err := rows.Scan(&ed.ID, &ed.Scope, &ed.Subject, &ed.Predicate, &ed.Object, &ed.Importance, &validFrom,
+			&validTo, &ed.InvalidReason, &ed.InvalidatedBy, &sources, &createdAt, &lastAccessed, &ed.AccessCount); err != nil {
+			return err
+		}
+		if err := json.Unmarshal([]byte(sources), &ed.Sources); err != nil {
+			return fmt.Errorf("edge %s sources: %w", ed.ID, err)
+		}
+		if ed.ValidFrom, err = parseTime(validFrom); err != nil {
+			return err
+		}
+		if validTo.Valid {
+			t, err := parseTime(validTo.String)
+			if err != nil {
+				return err
+			}
+			ed.ValidTo = &t
+		}
+		if ed.CreatedAt, err = parseTime(createdAt); err != nil {
+			return err
+		}
+		if ed.LastAccessed, err = parseTime(lastAccessed); err != nil {
+			return err
+		}
+		if err := g.apply(Op{T: OpEdge, Edge: &ed}); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 // Writable returns nil if a write may be committed, else ErrDegraded or a closed-store error.
@@ -187,13 +350,13 @@ func (s *Store) Writable() error {
 	if s.degraded {
 		return ErrDegraded
 	}
-	if s.wal == nil {
+	if s.closed {
 		return errors.New("store closed")
 	}
 	return nil
 }
 
-// Commit applies ops to the graph, then appends them as one WAL line.
+// Commit applies ops to the graph, then writes them in one transaction.
 // The caller holds the write lock.
 func (s *Store) Commit(ops []Op) error {
 	if err := s.Writable(); err != nil {
@@ -214,8 +377,8 @@ func (s *Store) Commit(ops []Op) error {
 	return s.Append(ops)
 }
 
-// Append writes ops as one WAL line. The ops must already be applied to the graph.
-// The caller holds the write lock. If the append fails, the store is degraded.
+// Append writes ops and meta.next_id in one transaction. The ops must already be applied to the graph.
+// The caller holds the write lock. If the transaction fails, it is rolled back and the store is degraded.
 func (s *Store) Append(ops []Op) error {
 	if err := s.Writable(); err != nil {
 		return err
@@ -223,147 +386,214 @@ func (s *Store) Append(ops []Op) error {
 	if len(ops) == 0 {
 		return nil
 	}
-	line, err := json.Marshal(walRecord{Seq: s.seq + 1, Ops: ops})
-	if err != nil {
-		return fmt.Errorf("encode wal line: %w", err)
-	}
-	line = append(line, '\n')
-	if _, err := s.wal.Write(line); err != nil {
+	if err := s.write(ops); err != nil {
 		s.degraded = true
-		return fmt.Errorf("%w: wal append: %w", ErrDegraded, err)
-	}
-	if s.fsync {
-		if err := s.wal.Sync(); err != nil {
-			s.degraded = true
-			return fmt.Errorf("%w: wal sync: %w", ErrDegraded, err)
-		}
-	}
-	s.seq++
-	s.batches++
-	s.walBytes += int64(len(line))
-	// The line is durable, so a failed snapshot does not fail the write.
-	// batches stays high, so the next write tries the snapshot again.
-	if s.snapshotEvery > 0 && s.batches >= s.snapshotEvery {
-		if err := s.Snapshot(); err != nil {
-			log.Printf("memory: auto snapshot failed, will retry: %v", err)
-		}
+		return fmt.Errorf("%w: sqlite write: %w", ErrDegraded, err)
 	}
 	return nil
 }
 
-// Snapshot writes snapshot.json atomically, then truncates the WAL.
-func (s *Store) Snapshot() error {
-	if s.wal == nil {
+func (s *Store) write(ops []Op) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	for _, op := range ops {
+		if err := execOp(tx, s.g, op); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('next_id', ?)`, strconv.FormatInt(s.g.nextID, 10)); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+// execOp turns one op into SQL. The graph already holds the op's result, which touch reads.
+func execOp(tx *sql.Tx, g *Graph, op Op) error {
+	switch op.T {
+	case OpEntity:
+		if op.Entity == nil {
+			return fmt.Errorf("%w: entity op without entity", ErrInvalid)
+		}
+		e := op.Entity
+		aliases, err := encJSON(e.Aliases)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(`INSERT OR REPLACE INTO entities (id, scope, name, norm_name, type, aliases, description, vec, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			e.ID, e.Scope, e.Name, e.NormName, e.Type, aliases, e.Description, encVec(e.Vec), fmtTime(e.CreatedAt), fmtTime(e.UpdatedAt))
+		return err
+	case OpEpisode:
+		if op.Episode == nil {
+			return fmt.Errorf("%w: episode op without episode", ErrInvalid)
+		}
+		ep := op.Episode
+		meta, err := encJSON(ep.Metadata)
+		if err != nil {
+			return err
+		}
+		ents, err := encJSON(ep.Entities)
+		if err != nil {
+			return err
+		}
+		descs, err := encJSON(ep.Descs)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(`INSERT OR REPLACE INTO episodes (id, scope, text, role, source, metadata, time, status, error, attempts, archived, entities, descs, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			ep.ID, ep.Scope, ep.Text, ep.Role, ep.Source, meta, fmtTime(ep.Time), ep.Status, ep.Error, ep.Attempts,
+			boolInt(ep.Archived), ents, descs, fmtTime(ep.CreatedAt))
+		return err
+	case OpEdge:
+		if op.Edge == nil {
+			return fmt.Errorf("%w: edge op without edge", ErrInvalid)
+		}
+		ed := op.Edge
+		src, err := encJSON(ed.Sources)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(`INSERT OR REPLACE INTO edges (id, scope, subject, predicate, object, importance, valid_from, valid_to, invalid_reason, invalidated_by, sources, created_at, last_accessed, access_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			ed.ID, ed.Scope, ed.Subject, ed.Predicate, ed.Object, ed.Importance, fmtTime(ed.ValidFrom), nullTime(ed.ValidTo),
+			ed.InvalidReason, ed.InvalidatedBy, src, fmtTime(ed.CreatedAt), fmtTime(ed.LastAccessed), ed.AccessCount)
+		return err
+	case OpDelEntity:
+		_, err := tx.Exec(`DELETE FROM entities WHERE id = ?`, op.ID)
+		return err
+	case OpDelEpisode:
+		_, err := tx.Exec(`DELETE FROM episodes WHERE id = ?`, op.ID)
+		return err
+	case OpDelEdge:
+		_, err := tx.Exec(`DELETE FROM edges WHERE id = ?`, op.ID)
+		return err
+	case OpTouch:
+		for _, id := range op.IDs {
+			if ed, ok := g.edges[id]; ok {
+				if _, err := tx.Exec(`UPDATE edges SET last_accessed = ?, access_count = ? WHERE id = ?`,
+					fmtTime(ed.LastAccessed), ed.AccessCount, id); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	case OpDelScope:
+		for _, tbl := range []string{"edges", "episodes", "entities"} {
+			if _, err := tx.Exec("DELETE FROM "+tbl+" WHERE scope = ?", op.Scope); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("%w: unknown op %q", ErrInvalid, op.T)
+}
+
+// Checkpoint moves the WAL into the database file and truncates the -wal file to 0 bytes.
+// The caller holds the write lock.
+func (s *Store) Checkpoint() error {
+	if s.closed {
 		return errors.New("store closed")
 	}
-	sf := snapshotFile{
-		Version: snapshotVersion,
-		Seq:     s.seq,
-		NextID:  s.g.nextID,
-		SavedAt: s.now().UTC(),
+	return s.checkpoint()
+}
+
+func (s *Store) checkpoint() error {
+	var busy, logFrames, done int
+	if err := s.db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &done); err != nil {
+		return fmt.Errorf("checkpoint: %w", err)
 	}
-	for _, e := range s.g.entities {
-		sf.Entities = append(sf.Entities, *e)
+	if busy != 0 {
+		return fmt.Errorf("checkpoint: busy, %d frames not written", logFrames-done)
 	}
-	for _, ep := range s.g.episodes {
-		sf.Episodes = append(sf.Episodes, *ep)
-	}
-	for _, ed := range s.g.edges {
-		sf.Edges = append(sf.Edges, *ed)
-	}
-	sort.Slice(sf.Entities, func(i, j int) bool { return sf.Entities[i].ID < sf.Entities[j].ID })
-	sort.Slice(sf.Episodes, func(i, j int) bool { return sf.Episodes[i].ID < sf.Episodes[j].ID })
-	sort.Slice(sf.Edges, func(i, j int) bool { return sf.Edges[i].ID < sf.Edges[j].ID })
-	data, err := json.Marshal(sf)
-	if err != nil {
-		return fmt.Errorf("encode snapshot: %w", err)
-	}
-	tmp := s.path(snapshotTmpName)
-	if err := writeSynced(tmp, data); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, s.path(snapshotName)); err != nil {
-		return fmt.Errorf("rename snapshot: %w", err)
-	}
-	if err := syncDir(s.dir); err != nil {
-		return err
-	}
-	if err := s.wal.Close(); err != nil {
-		s.degraded = true
-		return fmt.Errorf("close wal: %w", err)
-	}
-	wal, err := os.OpenFile(s.path(walFileName), os.O_CREATE|os.O_TRUNC|os.O_WRONLY|os.O_APPEND, 0o640)
-	if err != nil {
-		s.wal = nil
-		s.degraded = true
-		return fmt.Errorf("truncate wal: %w", err)
-	}
-	s.wal = wal
-	s.batches = 0
-	s.walBytes = 0
-	s.lastSnapshot = sf.SavedAt
 	return nil
 }
 
-// Close writes a snapshot and closes the WAL file. Safe to call twice.
+// Close checkpoints, closes the database and releases the file lock. Safe to call twice.
+// A degraded store skips the checkpoint and returns an error that wraps ErrDegraded.
 func (s *Store) Close() error {
-	if s.wal == nil {
-		if s.degraded {
-			return ErrDegraded
-		}
+	if s.closed {
 		return nil
 	}
 	var err error
 	if s.degraded {
-		// A failed WAL means memory may not match disk. Do not write a snapshot from it.
-		err = fmt.Errorf("%w: closed without snapshot", ErrDegraded)
+		err = fmt.Errorf("%w: closed without checkpoint", ErrDegraded)
 	} else {
-		err = s.Snapshot()
+		err = s.checkpoint()
 	}
-	if cerr := s.wal.Close(); err == nil {
+	s.closed = true
+	if cerr := s.db.Close(); err == nil {
 		err = cerr
 	}
-	s.wal = nil
 	return err
 }
 
-// Seq returns the last committed WAL sequence number.
-func (s *Store) Seq() uint64 { return s.seq }
-
-// WALBytes returns the size of the WAL since the last snapshot.
-func (s *Store) WALBytes() int64 { return s.walBytes }
-
-// LastSnapshot returns the time of the last snapshot, or the zero time.
-func (s *Store) LastSnapshot() time.Time { return s.lastSnapshot }
-
-// Degraded reports whether a WAL write failed earlier.
-func (s *Store) Degraded() bool { return s.degraded }
-
-// syncDir fsyncs a directory, so a rename inside it is durable.
-func syncDir(dir string) error {
-	f, err := os.Open(dir)
-	if err != nil {
-		return fmt.Errorf("open data dir: %w", err)
+// DBBytes returns the size of goagent.db plus goagent.db-wal.
+func (s *Store) DBBytes() int64 {
+	var n int64
+	for _, p := range []string{s.path, s.path + "-wal"} {
+		if fi, err := os.Stat(p); err == nil {
+			n += fi.Size()
+		}
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return fmt.Errorf("sync data dir: %w", err)
-	}
-	return f.Close()
+	return n
 }
 
-func writeSynced(path string, data []byte) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
+// Degraded reports whether a write failed earlier.
+func (s *Store) Degraded() bool { return s.degraded }
+
+func encJSON(v any) (string, error) {
+	b, err := json.Marshal(v)
 	if err != nil {
-		return fmt.Errorf("create %s: %w", filepath.Base(path), err)
+		return "", fmt.Errorf("encode json: %w", err)
 	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		return fmt.Errorf("write %s: %w", filepath.Base(path), err)
+	return string(b), nil
+}
+
+// encVec stores a vector as float32 little-endian. No vector is NULL.
+func encVec(v []float32) []byte {
+	if len(v) == 0 {
+		return nil
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return fmt.Errorf("sync %s: %w", filepath.Base(path), err)
+	b := make([]byte, 4*len(v))
+	for i, f := range v {
+		binary.LittleEndian.PutUint32(b[4*i:], math.Float32bits(f))
 	}
-	return f.Close()
+	return b
+}
+
+func decVec(b []byte) []float32 {
+	if len(b) < 4 {
+		return nil
+	}
+	out := make([]float32, len(b)/4)
+	for i := range out {
+		out[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[4*i:]))
+	}
+	return out
+}
+
+func fmtTime(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+
+func nullTime(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return fmtTime(*t)
+}
+
+func parseTime(s string) (time.Time, error) {
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("bad time %q: %w", s, err)
+	}
+	return t, nil
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

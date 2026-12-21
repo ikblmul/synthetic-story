@@ -101,7 +101,7 @@ func Open(cfg Config, llm LLM, emb Embedder) (*Agent, error) {
 	return a, nil
 }
 
-// Close stops the workers (waits up to 10 s), writes a snapshot and closes the files.
+// Close stops the workers (waits up to 10 s), checkpoints the database and closes it.
 // It is safe to call twice.
 func (a *Agent) Close() error {
 	a.qmu.Lock()
@@ -307,13 +307,13 @@ func (a *Agent) orphanOps(b *writeBatch, touched map[string]struct{}, res *Delet
 	return nil
 }
 
-// commitDelete appends the batch and writes a snapshot, so deleted data leaves the disk files.
+// commitDelete appends the batch and checkpoints the WAL, so deleted data leaves goagent.db and goagent.db-wal.
 // The caller holds the write lock.
 func (a *Agent) commitDelete(b *writeBatch) error {
 	if err := a.st.Append(b.ops); err != nil {
 		return err
 	}
-	return a.st.Snapshot()
+	return a.st.Checkpoint()
 }
 
 // DeleteEntity removes an entity and every edge on it. With purgeEpisodes, it also removes
@@ -687,10 +687,7 @@ func (a *Agent) Stats(scope string) Stats {
 	}
 	s.Scopes = len(scopes)
 	s.QueueLength = len(a.queue)
-	s.WALBytes = a.st.WALBytes()
-	if t := a.st.LastSnapshot(); !t.IsZero() {
-		s.LastSnapshot = &t
-	}
+	s.DBBytes = a.st.DBBytes()
 	s.EmbeddingsOn = a.emb != nil
 	s.Degraded = a.st.Degraded()
 	return s

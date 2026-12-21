@@ -65,3 +65,10 @@ func TestMalformedNumberNamesVariable(t *testing.T) {
 		}
 	}
 }
+
+// AC-S19: SNAPSHOT_EVERY is ignored with a warning, not an error.
+func TestSnapshotEveryIsIgnored(t *testing.T) {
+	if _, err := configFrom(lookupMap(map[string]string{"SNAPSHOT_EVERY": "5"})); err != nil {
+		t.Fatalf("SNAPSHOT_EVERY must not be an error: %v", err)
+	}
+}

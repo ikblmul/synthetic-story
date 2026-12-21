@@ -133,11 +133,11 @@ func ingestScripted(t *testing.T, a *Agent, scope, text string) IngestResult {
 	return res
 }
 
-// walAndSnapshotBytes returns the bytes of both disk files.
-func walAndSnapshotBytes(t *testing.T, dir string) []byte {
+// dbFileBytes returns the bytes of goagent.db and goagent.db-wal.
+func dbFileBytes(t *testing.T, dir string) []byte {
 	t.Helper()
 	var all []byte
-	for _, name := range []string{"wal.jsonl", "snapshot.json"} {
+	for _, name := range []string{dbFileName, dbFileName + "-wal"} {
 		data, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil && !os.IsNotExist(err) {
 			t.Fatal(err)
@@ -195,7 +195,7 @@ func TestDeleteEntityPurgeRemovesAllTraces(t *testing.T) {
 		}
 	}
 	a.mu.RUnlock()
-	if bytes.Contains(walAndSnapshotBytes(t, dir), []byte("Alice")) {
+	if bytes.Contains(dbFileBytes(t, dir), []byte("Alice")) {
 		t.Error("disk files still hold the name Alice")
 	}
 }

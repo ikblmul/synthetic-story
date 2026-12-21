@@ -203,7 +203,7 @@ func (g *Graph) removeScope(scope string) {
 	}
 }
 
-// apply is the only way to change the graph. Live writes and WAL replay both call it.
+// apply is the only way to change the graph. Live writes and the store load both call it.
 // It copies the payload, so the caller keeps its own values.
 func (g *Graph) apply(op Op) error {
 	switch op.T {

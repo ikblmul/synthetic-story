@@ -2,6 +2,7 @@ package memory
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -23,7 +24,6 @@ type Config struct {
 	MaxTextChars     int
 	AsyncWorkers     int
 	AsyncQueue       int
-	SnapshotEvery    int
 	Fsync            bool
 	ConsolidateEvery time.Duration
 	MaxEpisodes      int
@@ -44,7 +44,6 @@ func DefaultConfig() Config {
 		MaxTextChars:     8000,
 		AsyncWorkers:     2,
 		AsyncQueue:       256,
-		SnapshotEvery:    1000,
 		Fsync:            true,
 		ConsolidateEvery: 10 * time.Minute,
 		MaxEpisodes:      10000,
@@ -80,7 +79,9 @@ func configFrom(lookup func(string) (string, bool)) (Config, error) {
 	r.integer("MAX_TEXT_CHARS", &c.MaxTextChars)
 	r.integer("ASYNC_WORKERS", &c.AsyncWorkers)
 	r.integer("ASYNC_QUEUE", &c.AsyncQueue)
-	r.integer("SNAPSHOT_EVERY", &c.SnapshotEvery)
+	if _, ok := lookup("SNAPSHOT_EVERY"); ok {
+		log.Printf("memory: SNAPSHOT_EVERY is ignored: the store is SQLite now")
+	}
 	r.boolean("FSYNC", &c.Fsync)
 	r.duration("CONSOLIDATE_INTERVAL", &c.ConsolidateEvery)
 	r.integer("MAX_EPISODES", &c.MaxEpisodes)

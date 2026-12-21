@@ -42,7 +42,7 @@ func (a *Agent) Consolidate(ctx context.Context) (ConsolidateReport, error) {
 	defer a.consolMu.Unlock()
 	var rep ConsolidateReport
 	steps := []func(*ConsolidateReport) error{
-		a.requeueStep, a.archiveStep, a.staleStep, a.pruneHistoryStep, a.orphanStep, a.snapshotStep,
+		a.requeueStep, a.archiveStep, a.staleStep, a.pruneHistoryStep, a.orphanStep, a.checkpointStep,
 	}
 	for _, step := range steps {
 		if err := ctx.Err(); err != nil {
@@ -226,12 +226,12 @@ func (a *Agent) orphanStep(rep *ConsolidateReport) error {
 	return a.st.Append(b.ops)
 }
 
-// snapshotStep is step 6: write a snapshot so the run is on disk.
-func (a *Agent) snapshotStep(rep *ConsolidateReport) error {
+// checkpointStep is step 6: move the WAL into goagent.db so the run is on disk.
+func (a *Agent) checkpointStep(rep *ConsolidateReport) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err := a.st.Writable(); err != nil {
 		return err
 	}
-	return a.st.Snapshot()
+	return a.st.Checkpoint()
 }

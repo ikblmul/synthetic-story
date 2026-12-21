@@ -1,7 +1,9 @@
 package memory
 
 import (
-	"encoding/json"
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,7 +16,7 @@ import (
 func testCfg(dir string) Config {
 	c := DefaultConfig()
 	c.DataDir = dir
-	c.SnapshotEvery = 0
+	c.Fsync = false
 	c.Now = func() time.Time { return t0 }
 	return c
 }
@@ -25,6 +27,7 @@ func mustOpen(t *testing.T, dir string) (*Store, *Graph) {
 	if err != nil {
 		t.Fatalf("OpenStore: %v", err)
 	}
+	t.Cleanup(func() { _ = s.Close() }) // no-op if the test already closed it
 	return s, g
 }
 
@@ -81,16 +84,16 @@ func sameGraph(t *testing.T, want, got *Graph) {
 	}
 }
 
-func walLine(t *testing.T, seq uint64, ops ...Op) []byte {
+func rowCount(t *testing.T, s *Store, table string) int {
 	t.Helper()
-	b, err := json.Marshal(walRecord{Seq: seq, Ops: ops})
-	if err != nil {
+	var n int
+	if err := s.db.QueryRow("SELECT count(*) FROM " + table).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
-	return append(b, '\n')
+	return n
 }
 
-// AC3
+// AC-S1
 func TestReopenEqualsGraphBeforeClose(t *testing.T) {
 	dir := t.TempDir()
 	s, g := mustOpen(t, dir)
@@ -100,91 +103,136 @@ func TestReopenEqualsGraphBeforeClose(t *testing.T) {
 	sameGraph(t, g, g2)
 }
 
-// AC4
-func TestSnapshotThenCrashBeforeWALTruncate(t *testing.T) {
-	dir := t.TempDir()
-	s, g := mustOpen(t, dir)
+// AC-S2
+func TestDBHoldsRowsAndVersion(t *testing.T) {
+	s, _ := mustOpen(t, t.TempDir())
 	must(t, s.Commit(sampleOps()))
-	walPath := filepath.Join(dir, walFileName)
-	walBefore, err := os.ReadFile(walPath)
-	must(t, err)
-	must(t, s.Snapshot())
-	must(t, s.Close())
-	// Simulate a crash after the snapshot rename and before the WAL truncate.
-	must(t, os.WriteFile(walPath, walBefore, 0o640))
-	_, g2 := mustOpen(t, dir)
-	sameGraph(t, g, g2)
-}
-
-// AC5
-func TestTornLastLineIsCut(t *testing.T) {
-	dir := t.TempDir()
-	s, g := mustOpen(t, dir)
-	must(t, s.Commit(sampleOps()))
-	must(t, s.Close())
-	f, err := os.OpenFile(filepath.Join(dir, walFileName), os.O_APPEND|os.O_WRONLY, 0o640)
-	must(t, err)
-	_, err = f.WriteString(`{"seq":2,"ops":[{"t":"entity","entity":{"id":"ent_9"`)
-	must(t, err)
-	must(t, f.Close())
-
-	s2, g2 := mustOpen(t, dir)
-	sameGraph(t, g, g2)
-	bob := ent("ent_10", "default", "Bob")
-	must(t, s2.Commit([]Op{{T: OpEntity, Entity: &bob}}))
-	must(t, s2.Close())
-	_, g3 := mustOpen(t, dir)
-	if _, ok := g3.entities["ent_10"]; !ok {
-		t.Fatalf("append after cut was lost")
+	if n := rowCount(t, s, "entities"); n != 2 {
+		t.Errorf("entities = %d, want 2", n)
 	}
-	if _, ok := g3.entities["ent_9"]; ok {
-		t.Fatalf("torn batch was applied")
+	if n := rowCount(t, s, "episodes"); n != 1 {
+		t.Errorf("episodes = %d, want 1", n)
+	}
+	if n := rowCount(t, s, "edges"); n != 1 {
+		t.Errorf("edges = %d, want 1", n)
+	}
+	var ver int
+	must(t, s.db.QueryRow("PRAGMA user_version").Scan(&ver))
+	if ver != 1 {
+		t.Errorf("user_version = %d, want 1", ver)
+	}
+	var mode string
+	must(t, s.db.QueryRow("PRAGMA journal_mode").Scan(&mode))
+	if mode != "wal" {
+		t.Errorf("journal_mode = %q, want wal", mode)
 	}
 }
 
-func TestBadLineInMiddleIsError(t *testing.T) {
-	dir := t.TempDir()
-	var data []byte
-	data = append(data, walLine(t, 1, sampleOps()...)...)
-	data = append(data, "not json\n"...)
-	data = append(data, walLine(t, 2)...)
-	must(t, os.WriteFile(filepath.Join(dir, walFileName), data, 0o640))
-	if _, _, err := OpenStore(testCfg(dir)); err == nil {
-		t.Fatalf("OpenStore accepted a bad line in the middle")
-	}
-}
-
-// AC6
+// AC-S3
 func TestIDCounterAfterDeleteAndReopen(t *testing.T) {
-	for _, snap := range []bool{false, true} {
-		t.Run(map[bool]string{false: "wal only", true: "snapshot"}[snap], func(t *testing.T) {
-			dir := t.TempDir()
-			s, g := mustOpen(t, dir)
-			var ops []Op
-			for i := 0; i < 3; i++ {
-				e := ent(g.NewID("ent"), "default", "Name"+strings.Repeat("x", i))
-				ops = append(ops, Op{T: OpEntity, Entity: &e})
-			}
-			must(t, s.Commit(ops))
-			must(t, s.Commit([]Op{{T: OpDelEntity, ID: "ent_3"}}))
-			if snap {
-				must(t, s.Snapshot())
-			}
-			must(t, s.Close())
-			_, g2 := mustOpen(t, dir)
-			if id := g2.NewID("ent"); id != "ent_4" {
-				t.Fatalf("next ID after reopen = %s, want ent_4", id)
-			}
-		})
+	dir := t.TempDir()
+	s, g := mustOpen(t, dir)
+	var ops []Op
+	for i := 0; i < 3; i++ {
+		e := ent(g.NewID("ent"), "default", "Name"+strings.Repeat("x", i))
+		ops = append(ops, Op{T: OpEntity, Entity: &e})
+	}
+	must(t, s.Commit(ops))
+	must(t, s.Commit([]Op{{T: OpDelEntity, ID: "ent_3"}}))
+	must(t, s.Close())
+	_, g2 := mustOpen(t, dir)
+	if id := g2.NewID("ent"); id != "ent_4" {
+		t.Fatalf("next ID after reopen = %s, want ent_4", id)
 	}
 }
 
-func TestStoreRemovesStaleTmpAndRoundTripsRecords(t *testing.T) {
-	dir := t.TempDir()
-	must(t, os.WriteFile(filepath.Join(dir, snapshotTmpName), []byte("partial"), 0o640))
-	s, _ := mustOpen(t, dir)
+// AC-S5
+func TestFailedBatchRollsBackAndDegrades(t *testing.T) {
+	s, _ := mustOpen(t, t.TempDir())
+	_, err := s.db.Exec(`CREATE TRIGGER fail_bad BEFORE INSERT ON episodes WHEN NEW.id = 'epi_bad' BEGIN SELECT RAISE(ABORT, 'boom'); END`)
+	must(t, err)
+	ops := sampleOps()
+	bad := Episode{ID: "epi_bad", Scope: "default", Text: "x", Role: "user", Status: "done", Time: t0, CreatedAt: t0}
+	ops = append(ops, Op{T: OpEpisode, Episode: &bad})
+	if err := s.Commit(ops); !errors.Is(err, ErrDegraded) {
+		t.Fatalf("Commit: %v, want ErrDegraded", err)
+	}
+	if !s.Degraded() {
+		t.Fatal("store not degraded after failed transaction")
+	}
+	for _, tbl := range []string{"entities", "episodes", "edges"} {
+		if n := rowCount(t, s, tbl); n != 0 {
+			t.Errorf("%s = %d rows after rollback, want 0", tbl, n)
+		}
+	}
+}
+
+// AC-S18
+func TestSynchronousFollowsFsync(t *testing.T) {
+	for fsync, want := range map[bool]int{true: 2, false: 1} {
+		c := testCfg(t.TempDir())
+		c.Fsync = fsync
+		s, _, err := OpenStore(c)
+		must(t, err)
+		var v int
+		must(t, s.db.QueryRow("PRAGMA synchronous").Scan(&v))
+		if v != want {
+			t.Errorf("Fsync=%v: synchronous = %d, want %d", fsync, v, want)
+		}
+		must(t, s.Close())
+	}
+}
+
+// AC-S21
+func TestSecondCloseOKAndWriteAfterCloseFails(t *testing.T) {
+	s, _ := mustOpen(t, t.TempDir())
 	must(t, s.Close())
-	if _, err := os.Stat(filepath.Join(dir, snapshotTmpName)); !os.IsNotExist(err) {
-		t.Fatalf("stale snapshot.json.tmp not removed")
+	if err := s.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	e := ent("ent_1", "default", "X")
+	if err := s.Commit([]Op{{T: OpEntity, Entity: &e}}); err == nil {
+		t.Fatal("write after Close must fail")
+	}
+}
+
+func TestCheckpointEmptiesWAL(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := mustOpen(t, dir)
+	must(t, s.Commit(sampleOps()))
+	must(t, s.Checkpoint())
+	if fi, err := os.Stat(filepath.Join(dir, dbFileName+"-wal")); err == nil && fi.Size() != 0 {
+		t.Fatalf("-wal size = %d after checkpoint, want 0", fi.Size())
+	}
+}
+
+// AC-S17
+func TestConsolidateArchivesAndSurvivesReopen(t *testing.T) {
+	dir := t.TempDir()
+	a := openWith(t, dir, &FakeLLM{}, func(c *Config) { c.MaxEpisodes = 2 })
+	ann := putEntity(t, a, "", "Ann")
+	for i := 0; i < 4; i++ {
+		putEpisode(t, a, "", fmt.Sprintf("note %d", i), testNow.Add(time.Duration(i)*time.Minute), "done", ann)
+	}
+	rep, err := a.Consolidate(context.Background())
+	must(t, err)
+	if rep.EpisodesArchived != 2 {
+		t.Fatalf("archived = %d, want 2", rep.EpisodesArchived)
+	}
+	if fi, err := os.Stat(filepath.Join(dir, dbFileName+"-wal")); err == nil && fi.Size() != 0 {
+		t.Fatalf("-wal size = %d after consolidation, want 0", fi.Size())
+	}
+	must(t, a.Close())
+	s, g, err := OpenStore(testCfg(dir))
+	must(t, err)
+	defer s.Close()
+	n := 0
+	for _, ep := range g.episodes {
+		if ep.Archived {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("archived after reopen = %d, want 2", n)
 	}
 }

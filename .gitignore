@@ -2,6 +2,7 @@
 data/
 wal.jsonl
 snapshot.json
+goagent.db*
 *.tmp
 
 # Binaries and test output

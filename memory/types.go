@@ -1,4 +1,4 @@
-// Package memory holds the graph memory model, text helpers, config, WAL and snapshot store.
+// Package memory holds the graph memory model, text helpers, config and the SQLite store.
 package memory
 
 import (
@@ -61,8 +61,7 @@ type Stats struct {
 	EdgesInvalid     int            `json:"edges_invalid"`
 	Scopes           int            `json:"scopes"`
 	QueueLength      int            `json:"queue_length"`
-	WALBytes         int64          `json:"wal_bytes"`
-	LastSnapshot     *time.Time     `json:"last_snapshot,omitempty"`
+	DBBytes          int64          `json:"db_bytes"`
 	EmbeddingsOn     bool           `json:"embeddings_on"`
 	Degraded         bool           `json:"degraded"`
 }
@@ -73,6 +72,7 @@ var (
 	ErrQueueFull = errors.New("async queue full")
 	ErrLLM       = errors.New("llm failure")
 	ErrDegraded  = errors.New("storage degraded")
+	ErrLocked    = errors.New("store locked by another process")
 	ErrConflict  = errors.New("conflict")
 )
 

@@ -34,7 +34,7 @@ func TestDeleteEpisodeRemovesItsDescriptionText(t *testing.T) {
 	if e := entityByNorm(a, "alice"); e.Description != "Alice likes cycling" {
 		t.Errorf("Alice description = %q, want only the remaining episode's text", e.Description)
 	}
-	for _, name := range []string{snapshotName, walFileName} {
+	for _, name := range []string{dbFileName, dbFileName + "-wal"} {
 		data, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil && !os.IsNotExist(err) {
 			t.Fatal(err)
