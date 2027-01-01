@@ -11,7 +11,7 @@ var extractT0 = time.Date(2026, 2, 1, 9, 0, 0, 0, time.UTC)
 
 func TestParseExtractionFencedWithProse(t *testing.T) {
 	reply := "Here is the result:\n```json\n{\"entities\":[{\"name\":\"Alice\",\"type\":\"person\"}],\"facts\":[]}\n```\nHope that helps."
-	ex, err := parseExtraction(reply, extractT0)
+	ex, err := parseExtraction(reply, Episode{Time: extractT0}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -21,7 +21,7 @@ func TestParseExtractionFencedWithProse(t *testing.T) {
 }
 
 func TestParseExtractionNotJSON(t *testing.T) {
-	if _, err := parseExtraction("I cannot help with that.", extractT0); err == nil {
+	if _, err := parseExtraction("I cannot help with that.", Episode{Time: extractT0}, false); err == nil {
 		t.Fatal("expected error for non-JSON reply")
 	}
 }
@@ -34,7 +34,7 @@ func TestParseExtractionCleans(t *testing.T) {
 	 {"subject":"Alice","predicate":"works at","object":"Acme","importance":7,"valid_from":"not a date"},
 	 {"subject":"Bob","predicate":"likes","object":"Tea","importance":"high"}
 	]}`
-	ex, err := parseExtraction(reply, extractT0)
+	ex, err := parseExtraction(reply, Episode{Time: extractT0}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestParseExtractionCaps(t *testing.T) {
 		facts = append(facts, fmt.Sprintf(`{"subject":"S%d","predicate":"p","object":"O%d"}`, i, i))
 	}
 	reply := `{"facts":[` + strings.Join(facts, ",") + `]}`
-	ex, err := parseExtraction(reply, extractT0)
+	ex, err := parseExtraction(reply, Episode{Time: extractT0}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,5 +87,38 @@ func TestParseConflict(t *testing.T) {
 	}
 	if _, err := parseConflict("nothing"); err == nil {
 		t.Error("expected error")
+	}
+}
+
+// A fact counts only when the text holds its quote. A model that invents a fact can't quote it.
+func TestFactsNeedTheirQuoteInTheText(t *testing.T) {
+	ep := Episode{Time: extractT0, Text: "Budi pindah ke Bandung, minggu lalu. He works at Acme-Corp now."}
+	fact := func(quote string) string {
+		return `{"facts":[{"subject":"Budi","predicate":"lives_in","object":"Bandung"` + quote + `}]}`
+	}
+	for name, c := range map[string]struct {
+		quote         string
+		require, kept bool
+	}{
+		"word for word":            {`,"quote":"Budi pindah ke Bandung"`, true, true},
+		"other case and marks":     {`,"quote":"\"budi PINDAH ke Bandung minggu lalu\""`, true, true},
+		"not in the text":          {`,"quote":"Budi lives in Jakarta"`, false, false},
+		"translated":               {`,"quote":"Budi moved to Bandung"`, false, false},
+		"part of a word":           {`,"quote":"Budi pindah ke Band"`, false, false},
+		"no quote":                 {``, false, true},
+		"no quote, one needed":     {``, true, false},
+		"empty quote, one needed":  {`,"quote":" ... "`, true, false},
+		"quote is no text, needed": {`,"quote":7`, true, false},
+	} {
+		ex, err := parseExtraction(fact(c.quote), ep, c.require)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if kept := len(ex.Facts) == 1; kept != c.kept || kept == (ex.Rejected == 1) {
+			t.Errorf("%s: kept %v with %d rejected, want kept %v", name, kept, ex.Rejected, c.kept)
+		}
+		if !c.kept && len(ex.Entities) != 0 {
+			t.Errorf("%s: a dropped fact left the entities %+v", name, ex.Entities)
+		}
 	}
 }

@@ -35,6 +35,7 @@ type ExtractedFact struct {
 type Extraction struct {
 	Entities []ExtractedEntity
 	Facts    []ExtractedFact
+	Rejected int // facts dropped because the text does not hold their quote
 }
 
 type rawFact struct {
@@ -44,6 +45,7 @@ type rawFact struct {
 	Importance json.RawMessage `json:"importance"`
 	ValidFrom  json.RawMessage `json:"valid_from"`
 	Negates    json.RawMessage `json:"negates"`
+	Quote      json.RawMessage `json:"quote"`
 }
 
 type rawExtraction struct {
@@ -65,8 +67,22 @@ func jsonObject(reply string) (string, error) {
 	return reply[i : j+1], nil
 }
 
-// parseExtraction parses and cleans an extract reply. episodeTime is the fallback valid_from.
-func parseExtraction(reply string, episodeTime time.Time) (Extraction, error) {
+// quoted reports whether text holds the quote of a fact. Case, punctuation and spacing do not count, but the words
+// must be whole and in order. given is false when the reply has no usable quote.
+func quoted(raw json.RawMessage, text string) (given, found bool) {
+	var q string
+	if json.Unmarshal(raw, &q) != nil {
+		return false, false
+	}
+	if q = Normalize(q); q == "" {
+		return false, false
+	}
+	return true, strings.Contains(" "+Normalize(text)+" ", " "+q+" ")
+}
+
+// parseExtraction parses and cleans an extract reply for ep. The time of ep is the fallback valid_from. A fact whose
+// quote is not in the text of ep is dropped. With requireQuotes, so is a fact with no quote.
+func parseExtraction(reply string, ep Episode, requireQuotes bool) (Extraction, error) {
 	obj, err := jsonObject(reply)
 	if err != nil {
 		return Extraction{}, err
@@ -77,6 +93,7 @@ func parseExtraction(reply string, episodeTime time.Time) (Extraction, error) {
 	}
 
 	var facts []ExtractedFact
+	rejected := 0
 	for _, f := range raw.Facts {
 		subj := cutRunes(strings.TrimSpace(f.Subject), maxNameRunes)
 		obj := cutRunes(strings.TrimSpace(f.Object), maxNameRunes)
@@ -88,7 +105,11 @@ func parseExtraction(reply string, episodeTime time.Time) (Extraction, error) {
 		if sn == "" || on == "" || sn == on {
 			continue
 		}
-		vf := episodeTime
+		if given, found := quoted(f.Quote, ep.Text); given && !found || !given && requireQuotes {
+			rejected++
+			continue
+		}
+		vf := ep.Time
 		var s string
 		if json.Unmarshal(f.ValidFrom, &s) == nil {
 			if t, err := time.Parse(time.RFC3339, strings.TrimSpace(s)); err == nil {
@@ -147,7 +168,7 @@ func parseExtraction(reply string, episodeTime time.Time) (Extraction, error) {
 		}
 		facts = kept
 	}
-	return Extraction{Entities: ents, Facts: facts}, nil
+	return Extraction{Entities: ents, Facts: facts, Rejected: rejected}, nil
 }
 
 // parseImportance clamps the value to 0..1. Missing or invalid means 0.5.

@@ -17,6 +17,7 @@ type Config struct {
 	LLMModel         string
 	LLMTimeout       time.Duration
 	LLMJSONMode      bool
+	RequireQuotes    bool // also drop a fact that comes with no quote
 	EmbedModel       string
 	EmbedBaseURL     string
 	EmbedAPIKey      string
@@ -69,6 +70,7 @@ func configFrom(lookup func(string) (string, bool)) (Config, error) {
 	r.str("LLM_MODEL", &c.LLMModel)
 	r.duration("LLM_TIMEOUT", &c.LLMTimeout)
 	r.boolean("LLM_JSON_MODE", &c.LLMJSONMode)
+	r.boolean("REQUIRE_QUOTES", &c.RequireQuotes)
 	r.str("EMBED_MODEL", &c.EmbedModel)
 	// Embedding URL and key follow the LLM values unless set.
 	c.EmbedBaseURL = c.LLMBaseURL
