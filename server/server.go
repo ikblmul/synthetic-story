@@ -34,6 +34,7 @@ func New(a *memory.Agent, authToken string, maxBodyBytes int64) http.Handler {
 	mux.HandleFunc("POST /v1/ingest", s.ingest)
 	mux.HandleFunc("POST /v1/ask", s.ask)
 	mux.HandleFunc("POST /v1/search", s.search)
+	mux.HandleFunc("GET /v1/facts/key", s.keyFacts)
 	mux.HandleFunc("GET /v1/entities", s.listEntities)
 	mux.HandleFunc("GET /v1/entities/{id}", s.getEntity)
 	mux.HandleFunc("GET /v1/entities/{id}/neighbors", s.neighbors)
@@ -151,6 +152,25 @@ func (s *server) search(w http.ResponseWriter, r *http.Request) {
 	}
 	res.Seeds, res.Facts, res.Episodes = nonNilSeeds(res.Seeds), nonNilFacts(res.Facts), nonNilEpisodes(res.Episodes)
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *server) keyFacts(w http.ResponseWriter, r *http.Request) {
+	scope, err := scopeParam(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	limit, err := intParam(r, "limit")
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	facts, err := s.a.KeyFacts(scope, limit)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string][]memory.FactView{"facts": facts})
 }
 
 func (s *server) listEntities(w http.ResponseWriter, r *http.Request) {

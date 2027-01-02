@@ -113,13 +113,16 @@ func (a *Agent) process(ctx context.Context, epID string) (IngestResult, error) 
 func (a *Agent) processClaimed(ctx context.Context, epID string) (IngestResult, error) {
 	a.mu.RLock()
 	stored, ok := a.g.episodes[epID]
-	need := ok && needsWork(stored)
+	need, due := ok && needsWork(stored), ok && checkDue(stored)
 	a.mu.RUnlock()
 	if !ok {
 		return IngestResult{}, errEpisodeGone
 	}
 	if !need {
 		return IngestResult{}, errSkipped
+	}
+	if due {
+		return IngestResult{EpisodeID: epID, Status: "done"}, a.recheck(ctx, epID)
 	}
 	ep, known, err := a.loadForExtract(epID)
 	if err != nil {
@@ -142,6 +145,7 @@ func (a *Agent) processClaimed(ctx context.Context, epID string) (IngestResult, 
 
 	existing, candIDs, hasNew := a.conflictCandidates(ep.Scope, ex)
 	var invalidate []string
+	checkErr := ""
 	if len(existing) > 0 && hasNew {
 		ids, err := a.detectConflicts(ctx, ex, existing)
 		switch {
@@ -150,7 +154,8 @@ func (a *Agent) processClaimed(ctx context.Context, epID string) (IngestResult, 
 		case ctx.Err() != nil:
 			return IngestResult{}, fmt.Errorf("%w: conflict: %w", ErrLLM, ctx.Err())
 		default:
-			log.Printf("memory: conflict check for %s failed, skipped: %v", epID, err)
+			log.Printf("memory: conflict check for %s failed, it runs again later: %v", epID, err)
+			checkErr = conflictDue + failureCode(err)
 		}
 		if !a.episodeExists(epID) {
 			return IngestResult{}, errEpisodeGone
@@ -161,7 +166,7 @@ func (a *Agent) processClaimed(ctx context.Context, epID string) (IngestResult, 
 	if err := ctx.Err(); err != nil {
 		return IngestResult{}, fmt.Errorf("%w: apply: %w", ErrLLM, err)
 	}
-	res, err := a.applyExtraction(epID, ex, candIDs, invalidate, vecs)
+	res, err := a.applyExtraction(epID, ex, candIDs, invalidate, checkErr, vecs)
 	if err == nil {
 		res.FactsRejected = ex.Rejected
 	}
@@ -373,7 +378,7 @@ func (a *Agent) detectConflicts(ctx context.Context, ex Extraction, existing []c
 	var newFacts []conflictNewFact
 	for _, f := range ex.Facts {
 		if !f.Negates {
-			newFacts = append(newFacts, conflictNewFact{Subject: f.Subject, Predicate: f.Predicate, Object: f.Object})
+			newFacts = append(newFacts, conflictNewFact{Subject: f.Subject, Predicate: f.Predicate, Object: f.Object, ValidFrom: f.ValidFrom.UTC().Format(time.RFC3339)})
 		}
 	}
 	msgs, err := buildConflictMessages(newFacts, existing)
@@ -388,7 +393,7 @@ func (a *Agent) detectConflicts(ctx context.Context, ex Extraction, existing []c
 }
 
 // applyExtraction writes the result under the write lock. It checks the state again first (spec 13).
-func (a *Agent) applyExtraction(epID string, ex Extraction, candIDs map[string]struct{}, invalidate []string, vecs map[string][]float32) (IngestResult, error) {
+func (a *Agent) applyExtraction(epID string, ex Extraction, candIDs map[string]struct{}, invalidate []string, checkErr string, vecs map[string][]float32) (IngestResult, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err := a.st.Writable(); err != nil {
@@ -446,8 +451,7 @@ func (a *Agent) applyExtraction(epID string, ex Extraction, candIDs map[string]s
 	}
 
 	// Facts (spec 9.4).
-	firstNew := map[string]string{}    // subject ID -> first edge created in this write
-	earliest := map[string]time.Time{} // subject ID -> earliest valid_from of new non-negating facts
+	var fresh []string // edges that this episode added or confirmed
 	for _, f := range ex.Facts {
 		sID := ids[Normalize(f.Subject)]
 		oID := ids[Normalize(f.Object)]
@@ -460,6 +464,9 @@ func (a *Agent) applyExtraction(epID string, ex Extraction, candIDs map[string]s
 			if !ok {
 				continue
 			}
+			if !episodeEvidence(stored).ends(a.evidenceLocked(g.edges[eid])) {
+				continue // it was said again since, or the person said it and an agent denies it
+			}
 			e := cloneEdge(*g.edges[eid])
 			t := f.ValidFrom
 			e.ValidTo = &t
@@ -471,9 +478,6 @@ func (a *Agent) applyExtraction(epID string, ex Extraction, candIDs map[string]s
 			res.FactsInvalidated++
 			continue
 		}
-		if t, ok := earliest[sID]; !ok || f.ValidFrom.Before(t) {
-			earliest[sID] = f.ValidFrom
-		}
 		if eid, ok := g.spo[spo]; ok {
 			e := cloneEdge(*g.edges[eid])
 			e.Sources = addSource(e.Sources, epID)
@@ -484,6 +488,7 @@ func (a *Agent) applyExtraction(epID string, ex Extraction, candIDs map[string]s
 				return IngestResult{}, err
 			}
 			res.FactsReinforced++
+			fresh = append(fresh, eid)
 			continue
 		}
 		e := Edge{
@@ -495,9 +500,7 @@ func (a *Agent) applyExtraction(epID string, ex Extraction, candIDs map[string]s
 			return IngestResult{}, err
 		}
 		res.FactsAdded++
-		if _, ok := firstNew[sID]; !ok {
-			firstNew[sID] = e.ID
-		}
+		fresh = append(fresh, e.ID)
 	}
 
 	// Contradictions (spec 9.5 step 6). Only candidates still valid are changed.
@@ -505,28 +508,20 @@ func (a *Agent) applyExtraction(epID string, ex Extraction, candIDs map[string]s
 		if _, ok := candIDs[id]; !ok {
 			continue
 		}
-		ed, ok := g.edges[id]
-		if !ok || ed.ValidTo != nil {
-			continue
-		}
-		to := ed.ValidFrom
-		if t, ok := earliest[ed.Subject]; ok && t.After(to) {
-			to = t
-		}
-		e := cloneEdge(*ed)
-		e.ValidTo = &to
-		e.InvalidReason = "superseded"
-		e.InvalidatedBy = firstNew[ed.Subject]
-		if err := b.add(Op{T: OpEdge, Edge: &e}); err != nil {
+		ended, err := a.settle(b, stored, fresh, id)
+		if err != nil {
 			return IngestResult{}, err
 		}
-		res.FactsInvalidated++
+		if ended {
+			res.FactsInvalidated++
+		}
 	}
 
 	// Episode becomes done.
 	epCopy := cloneEpisode(*stored)
 	epCopy.Status = "done"
-	epCopy.Error = ""
+	epCopy.Error = checkErr
+	epCopy.Attempts = 0
 	epCopy.Entities = append([]string{}, entList...)
 	epCopy.Descs = episodeDescs(ex, ids)
 	if err := b.add(Op{T: OpEpisode, Episode: &epCopy}); err != nil {

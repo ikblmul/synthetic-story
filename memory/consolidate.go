@@ -75,12 +75,14 @@ func (a *Agent) enqueueIfRoom(id string) (bool, error) {
 	}
 }
 
-// needsWork reports whether an episode waits for extraction: pending, or failed with fewer than maxRetryAttempts attempts.
+// needsWork reports whether an episode waits for extraction (pending, or failed with fewer than maxRetryAttempts
+// attempts) or for its conflict check.
 func needsWork(ep *Episode) bool {
-	return ep.Status == "pending" || (ep.Status == "failed" && ep.Attempts < maxRetryAttempts)
+	return ep.Status == "pending" || (ep.Status == "failed" && ep.Attempts < maxRetryAttempts) || checkDue(ep)
 }
 
-// requeueStep is step 1: pending episodes and failed ones with fewer than 3 attempts go to the queue.
+// requeueStep is step 1: pending episodes, failed ones with fewer than 3 attempts, and done ones whose conflict check
+// failed go to the queue.
 func (a *Agent) requeueStep(rep *ConsolidateReport) error {
 	a.mu.RLock()
 	defer a.mu.RUnlock()

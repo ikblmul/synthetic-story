@@ -184,6 +184,7 @@ type FactView struct {
 	ValidFrom time.Time  `json:"valid_from"`
 	ValidTo   *time.Time `json:"valid_to,omitempty"`
 	Sources   []string   `json:"sources"`
+	SaidBy    string     `json:"said_by,omitempty"` // "assistant" when the person never said it
 	Score     float64    `json:"score"`
 	Text      string     `json:"text"`
 }
@@ -194,6 +195,8 @@ type EpisodeView struct {
 	Text  string    `json:"text"`
 	Time  time.Time `json:"time"`
 	Score float64   `json:"score"`
+	// Outdated means that a fact of this text was replaced or denied since.
+	Outdated bool `json:"outdated,omitempty"`
 }
 
 // SeedView is one seed entity of a search.

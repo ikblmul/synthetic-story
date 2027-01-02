@@ -49,7 +49,12 @@ Most memory systems for agents need extra services: a vector database, a graph d
 - Optional embeddings for entity matching. Embeddings are off unless you set `EMBED_MODEL`.
 - Sync and async ingest. Async ingest returns at once and a worker pool does the extraction.
 - Scopes: one process can hold many users, sessions or agents. Scopes never see each other's data.
-- Background consolidation: retry failed episodes, archive old episodes, mark stale facts, prune history, delete orphan entities.
+- Who said it: a text of the assistant cannot end a fact that the person said. When the two disagree, both show, with a mark on the one that only the assistant said.
+- Order by time, not by arrival: an old text that comes in late does not replace a newer fact.
+- Outdated memories stand apart: ended facts, and texts with such a fact, come under "May be outdated:" in the context.
+- Key facts: one call gives the most important current facts of a scope, for a prompt that loads them on every turn.
+- Secrets are masked before storage: common forms of API keys, tokens, private keys and passwords.
+- Background consolidation: retry failed episodes and failed conflict checks, archive old episodes, mark stale facts, prune history, delete orphan entities.
 - Forget endpoints for entity, episode and scope. Each delete checkpoints the database, so the data also leaves the database files.
 - Optional shared bearer token for the HTTP API.
 - Input limits against oversized or poisoned input. The extraction prompt tells the LLM to treat the text as data, not as instructions.
@@ -113,16 +118,17 @@ Most memory systems for agents need extra services: a vector database, a graph d
 
 ### Write path
 
-1. The server checks the request and stores the raw text as an episode with the status `pending`. The text is durable before any LLM call.
+1. The server checks the request, replaces secrets in the text, `source` and `metadata` with `[REDACTED]`, and stores the text as an episode with the status `pending`. The text is durable before any LLM call, and a search can find it from then on.
 2. An LLM call extracts entities and facts as JSON. The prompt lists up to 20 known entities of the scope, so the LLM reuses their names.
 3. The agent looks up the quote of each fact in the text, without regard to case and punctuation. It drops a fact whose quote is not there. A fact with no quote stays, unless `REQUIRE_QUOTES` is `true`. The quote check finds invented facts. It does not find a wrong reading of a real sentence.
 4. The agent merges each entity into the graph. It matches by normalized name or alias. With embeddings on, it also matches by cosine similarity of at least 0.92.
 5. The agent adds each fact as an edge. A fact that already exists is reinforced: the new episode joins its `sources`.
 6. A second LLM call, the conflict check, runs only when the subject already has other valid facts. The LLM returns the IDs of old facts that can no longer be true.
+   The agent then decides which side ends. The later statement wins, by the time of the episodes and not by their arrival. A text with the role `assistant` does not end what a text with another role said. When neither side can end the other, both stay valid and both show.
 7. The agent applies all changes in one SQLite transaction and sets the episode to `done`.
 
 If the extraction fails, the episode gets the status `failed` and the call returns `llm_error`. The episode stays stored. Consolidation retries it, up to 3 attempts.
-If the conflict call fails, the ingest still succeeds. The agent logs the error and skips the invalidation.
+If the conflict call fails, the ingest still succeeds. The new facts are stored, and the `error` of the episode starts with `conflict check:`. Consolidation runs the check again, up to 20 times.
 
 ### Read path
 
@@ -131,8 +137,9 @@ If the conflict call fails, the ingest still succeeds. The agent logs the error 
 3. **Subgraph and PPR.** A breadth-first search from the seeds, up to `max_hops` (default 2, maximum 4) and at most 2000 nodes. Then Personalized PageRank (damping 0.85, at most 30 rounds) spreads the seed weight over the subgraph. Edges with more source episodes carry more weight.
 4. **Rank facts.** Score = 0.6 × relevance (from PPR) + 0.2 × importance + 0.2 × strength. Strength mixes recency (half-life `HALF_LIFE_HOURS`) and access frequency.
 5. **Rank episodes.** The episode score follows the AriGraph formula `n_i / max(N_i,1) × ln(max(N_i,1))`.
-6. **Context.** The agent builds a text block of facts and episodes, at most 6000 characters.
-7. **Answer.** `ask` sends the context and the question to the LLM in one call. If nothing is found, `ask` answers `I don't have any memory about that.` and makes no LLM call.
+6. **Unread texts.** An episode that the LLM has not read yet, or could not read, has no facts. It joins the result when it holds at least half of the words of the question. Such episodes get at most half of the places of `top_episodes`.
+7. **Context.** The agent builds a text block of at most 6000 characters: "Facts:", "Episodes:", and then "May be outdated:" with the ended facts and the episodes that have a replaced or denied fact (`outdated: true`).
+8. **Answer.** `ask` sends the context and the question to the LLM in one call. If nothing is found, `ask` answers `I don't have any memory about that.` and makes no LLM call.
 
 Invalid (ended) facts do not appear unless the request sets `include_history`. By default, retrieval also records the access on the returned facts (`touch`). You can switch this off with `"touch": false`.
 
@@ -248,6 +255,16 @@ curl -X POST http://127.0.0.1:8080/v1/search \
   -H "Content-Type: application/json" \
   -d '{"scope":"user-42","question":"Acme","top_facts":5}'
 ```
+
+### Key facts: `GET /v1/facts/key`
+
+The most important current facts of a scope, without a question and without an LLM call. Put them in the prompt of every turn, and use `search` for the rest.
+
+```sh
+curl "http://127.0.0.1:8080/v1/facts/key?scope=user-42&limit=10"
+```
+
+The response is `{"facts":[...]}`, with facts in the same form as `ask`. `limit` is 10 by default and at most 50. What the person said comes first, then the order is importance, number of sources and date.
 
 ### Browse the graph
 
@@ -413,6 +430,7 @@ You can also write your own `LLM` (one method, `Chat`) or `Embedder` (one method
 | `Ingest(ctx, IngestRequest) (IngestResult, error)` | Store text and extract facts. |
 | `Ask(ctx, AskRequest) (AskResult, error)` | Search, then answer with one LLM call. |
 | `Search(ctx, SearchRequest) (SearchResult, error)` | Search without an LLM call. |
+| `KeyFacts(scope, limit)` | The most important current facts, without a question and without an LLM call. |
 | `FindEntities(scope, q, limit)` | Find entities by name or token. |
 | `GetEntity(scope, id)` / `GetEpisode(scope, id)` | Read one object. |
 | `Neighbors(scope, id, depth, includeHistory)` | Walk the graph around an entity. |
@@ -479,7 +497,7 @@ What the agent does to protect data:
 
 Stop the server with SIGINT or SIGTERM. It finishes in-flight requests (up to 15 seconds), then closes the agent, which checkpoints the database.
 
-The project has no PII detection. The only privacy controls are scopes, the forget endpoints and the input limits. The LLM host you choose receives the text you ingest and the questions you ask.
+The project has no PII detection. The privacy controls are the masking of common secret forms, scopes, the forget endpoints and the input limits. The LLM host you choose receives the text you ingest and the questions you ask.
 
 ## Upgrading from v0.1.0
 
@@ -508,6 +526,7 @@ The design combines ideas from published work. The values of the parameters (dam
 | Keep ended facts as history instead of deleting them | RoMem, Li et al., https://arxiv.org/abs/2604.11544 |
 | Deletion must reach the graph storage and the files | Uproot, Al Farisi and Tan, https://arxiv.org/abs/2612.21492 |
 | Graph poisoning is a risk, so extraction output is data | GraphRAG under Fire, Liang et al., https://arxiv.org/abs/2501.14050 |
+| Separate scores for retrieval, learning, multi-hop reasoning and conflicts | MemoryAgentBench, Hu et al., https://arxiv.org/abs/2507.05257 |
 | Scoped memory per user, session and agent | Mem0, https://github.com/mem0ai/mem0 |
 
 Not built: community summaries (GraphRAG), A-MEM note linking, procedural memory and reflection.
@@ -523,6 +542,14 @@ go vet ./...
 
 The tests cover crash without `Close`, the lock (in one process and across processes), corrupt and legacy files, recovery, entity merge, contradiction handling, PPR ranking, consolidation, forget (including a scan of `goagent.db` and `goagent.db-wal` for deleted names), concurrent ingest of the same entity, and the HTTP routes.
 
+`TestSkills` scores five things apart, because one average hides a part that is broken: finding a fact, using a text right after it came in, joining facts of different sessions, handling a conflict, and "I don't know". It also has limits for the time of a search and the size of the context.
+
+```sh
+go test ./memory -run TestSkills -v
+```
+
+By default a scripted model reads the texts, so the score is about this library only, and the set is small. It is a regression check, not a benchmark. Set `SKILLS_LLM=1` and the `LLM_*` variables to run it with a real model.
+
 The repository includes no benchmark results. No number in this README comes from a benchmark of synthetic-story.
 
 ## Limitations
@@ -530,7 +557,9 @@ The repository includes no benchmark results. No number in this README comes fro
 - **One process per data directory.** The agent locks `goagent.db` while it runs. A second process does not start (`ErrLocked`). The `sqlite3` CLI cannot read the database while the agent runs.
 - **Untested tuning values.** The weights, thresholds, half-life and limits are starting points. No test or benchmark shows they are best. Tune them on your own data.
 - **Quality depends on your LLM.** Extraction and conflict checks are LLM calls. A weak model gives weak facts. An episode with unusable output becomes `failed` and the ingest returns 502.
-- **A failed conflict check keeps the old fact valid.** The agent stores the new fact and skips the invalidation.
+- **A failed conflict check delays the end of a fact.** Until consolidation runs the check again, the old and the new fact both show as valid.
+- **Long chains.** A search follows two links by default. A question that joins three or more facts needs a higher `max_hops` (at most 4).
+- **Masking knows common forms only.** A secret in an unknown form is stored. Texts from before this version are not masked.
 - **Duplicate entities.** Without embeddings, "Acme" and "Acme Inc" stay two entities. No job merges duplicates later.
 - **Memory size.** The whole graph lives in RAM. The embedding search is a scan over entities of the scope. Embedding vectors are stored in `goagent.db` as BLOBs.
 - **No PII policy.** See [Persistence and data safety](#persistence-and-data-safety).
