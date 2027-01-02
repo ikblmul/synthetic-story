@@ -135,7 +135,7 @@ func (a *Agent) processClaimed(ctx context.Context, epID string) (IngestResult, 
 	if !a.episodeExists(epID) {
 		return IngestResult{}, errEpisodeGone
 	}
-	ex, err := parseExtraction(reply, ep.Time)
+	ex, err := parseExtraction(reply, ep, a.cfg.RequireQuotes)
 	if err != nil {
 		return IngestResult{}, a.failure(ctx, epID, "extract", err)
 	}
@@ -161,7 +161,11 @@ func (a *Agent) processClaimed(ctx context.Context, epID string) (IngestResult, 
 	if err := ctx.Err(); err != nil {
 		return IngestResult{}, fmt.Errorf("%w: apply: %w", ErrLLM, err)
 	}
-	return a.applyExtraction(epID, ex, candIDs, invalidate, vecs)
+	res, err := a.applyExtraction(epID, ex, candIDs, invalidate, vecs)
+	if err == nil {
+		res.FactsRejected = ex.Rejected
+	}
+	return res, err
 }
 
 // failure marks the episode failed unless the context ended. Then the episode stays pending.

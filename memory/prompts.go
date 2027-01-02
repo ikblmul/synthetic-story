@@ -18,7 +18,8 @@ Reuse the exact name of a known entity when the text refers to the same thing.
 Facts are durable knowledge: state, preference, relation, event. Skip chit-chat.
 Schema:
 {"entities":[{"name":"...","type":"person|organization|place|thing|unknown","description":"..."}],
- "facts":[{"subject":"...","predicate":"verb_phrase","object":"...","importance":0.5,"valid_from":"RFC3339 time","negates":false}]}
+ "facts":[{"subject":"...","predicate":"verb_phrase","object":"...","importance":0.5,"valid_from":"RFC3339 time","negates":false,"quote":"..."}]}
+"quote" is the part of the text that states the fact, copied word for word in the language of the text. Leave out a fact that you cannot quote.
 Set "negates" to true only when the text says a fact no longer holds.`
 
 const conflictSystemPrompt = `You check a memory store for contradictions.

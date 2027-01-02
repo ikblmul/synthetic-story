@@ -27,6 +27,7 @@ type IngestResult struct {
 	FactsAdded       int    `json:"facts_added"`
 	FactsReinforced  int    `json:"facts_reinforced"`
 	FactsInvalidated int    `json:"facts_invalidated"`
+	FactsRejected    int    `json:"facts_rejected"` // the text does not hold their quote
 }
 
 // DeleteResult counts what a delete removed.

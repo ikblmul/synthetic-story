@@ -1,6 +1,6 @@
 # synthetic-story
 
-**A long-term memory service for LLM agents. It stores what users say as a temporal knowledge graph, and it uses only the Go standard library.**
+**A long-term memory service for LLM agents. It stores what users say as a temporal knowledge graph, in pure Go and one SQLite file.**
 
 synthetic-story turns text into a graph of entities, facts and source episodes. It answers questions from that graph with any OpenAI-compatible LLM. You can run it as an HTTP server (`goagentd`) or import it as a Go package.
 
@@ -39,6 +39,7 @@ Most memory systems for agents need extra services: a vector database, a graph d
 
 - Two memory types: episodes (raw text) and a semantic graph (entities and facts).
 - An LLM extracts (subject, predicate, object) triples from each text.
+- Quote check: the LLM quotes the words that state each fact. A fact whose quote is not in the text is dropped.
 - Entity merge: the same name in the same scope becomes one entity. Optional embeddings also merge near-duplicate names.
 - Temporal validity: every fact has `valid_from` and an optional `valid_to`.
 - Contradiction handling: an LLM compares new facts to nearby old facts. Outdated facts get `valid_to` and the reason `superseded`.
@@ -114,10 +115,11 @@ Most memory systems for agents need extra services: a vector database, a graph d
 
 1. The server checks the request and stores the raw text as an episode with the status `pending`. The text is durable before any LLM call.
 2. An LLM call extracts entities and facts as JSON. The prompt lists up to 20 known entities of the scope, so the LLM reuses their names.
-3. The agent merges each entity into the graph. It matches by normalized name or alias. With embeddings on, it also matches by cosine similarity of at least 0.92.
-4. The agent adds each fact as an edge. A fact that already exists is reinforced: the new episode joins its `sources`.
-5. A second LLM call, the conflict check, runs only when the subject already has other valid facts. The LLM returns the IDs of old facts that can no longer be true.
-6. The agent applies all changes in one SQLite transaction and sets the episode to `done`.
+3. The agent looks up the quote of each fact in the text, without regard to case and punctuation. It drops a fact whose quote is not there. A fact with no quote stays, unless `REQUIRE_QUOTES` is `true`. The quote check finds invented facts. It does not find a wrong reading of a real sentence.
+4. The agent merges each entity into the graph. It matches by normalized name or alias. With embeddings on, it also matches by cosine similarity of at least 0.92.
+5. The agent adds each fact as an edge. A fact that already exists is reinforced: the new episode joins its `sources`.
+6. A second LLM call, the conflict check, runs only when the subject already has other valid facts. The LLM returns the IDs of old facts that can no longer be true.
+7. The agent applies all changes in one SQLite transaction and sets the episode to `done`.
 
 If the extraction fails, the episode gets the status `failed` and the call returns `llm_error`. The episode stays stored. Consolidation retries it, up to 3 attempts.
 If the conflict call fails, the ingest still succeeds. The agent logs the error and skips the invalidation.
@@ -208,7 +210,7 @@ curl -X POST http://127.0.0.1:8080/v1/ingest \
 Example response (sync, 200). The counts depend on what the LLM extracts:
 
 ```json
-{"episode_id":"epi_1","status":"done","entities_created":3,"entities_matched":0,"facts_added":2,"facts_reinforced":0,"facts_invalidated":1}
+{"episode_id":"epi_1","status":"done","entities_created":3,"entities_matched":0,"facts_added":2,"facts_reinforced":0,"facts_invalidated":1,"facts_rejected":0}
 ```
 
 With `"mode":"async"`, the server answers 202 at once: `{"episode_id":"epi_1","status":"pending"}`. A worker does the extraction. Poll `GET /v1/episodes/{id}` to see the status.
@@ -438,6 +440,7 @@ Set these environment variables for `goagentd`. The `memory` package reads them 
 | `LLM_MODEL` | none | **Required.** Model name. |
 | `LLM_TIMEOUT` | `60s` | Timeout of each LLM request (Go duration). |
 | `LLM_JSON_MODE` | `false` | If `true`, send `response_format: {"type":"json_object"}` on extract and conflict calls. |
+| `REQUIRE_QUOTES` | `false` | Drop a fact that the LLM gives no quote for. Recommended for a small model. |
 | `EMBED_MODEL` | empty | Embedding model. If empty, embeddings are off. |
 | `EMBED_BASE_URL` | value of `LLM_BASE_URL` | Base URL. The client adds `/embeddings`. |
 | `EMBED_API_KEY` | value of `LLM_API_KEY` | Key for embeddings. |
