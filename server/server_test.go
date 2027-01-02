@@ -340,3 +340,19 @@ func TestStatsReportsDBBytesNotWAL(t *testing.T) {
 		}
 	}
 }
+
+func TestKeyFactsRoute(t *testing.T) {
+	h, _ := newTestServer(t, scriptedLLM(nil), "", 1<<20)
+	if r := do(t, h, "GET", "/v1/facts/key?scope=u", "", ""); r.code != 200 || strings.TrimSpace(r.body) != `{"facts":[]}` {
+		t.Fatalf("empty scope: %d %s", r.code, r.body)
+	}
+	if r := do(t, h, "POST", "/v1/ingest", "", `{"scope":"u","text":"Alice works at Acme"}`); r.code != 200 && r.code != 201 {
+		t.Fatalf("ingest: %d %s", r.code, r.body)
+	}
+	if r := do(t, h, "GET", "/v1/facts/key?scope=u&limit=3", "", ""); r.code != 200 || !strings.Contains(r.body, "Alice works at Acme") {
+		t.Errorf("key facts: %d %s", r.code, r.body)
+	}
+	if r := do(t, h, "GET", "/v1/facts/key?limit=-1", "", ""); r.code != 400 {
+		t.Errorf("limit -1: %d %s", r.code, r.body)
+	}
+}

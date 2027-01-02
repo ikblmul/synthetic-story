@@ -183,8 +183,12 @@ func (a *Agent) Ingest(ctx context.Context, req IngestRequest) (IngestResult, er
 		when = *req.Timestamp
 	}
 
+	text = hideSecrets(text)
+	for k, v := range meta {
+		meta[k] = hideSecrets(v)
+	}
 	ep := Episode{
-		Scope: scope, Text: text, Role: role, Source: req.Source, Metadata: meta,
+		Scope: scope, Text: text, Role: role, Source: hideSecrets(req.Source), Metadata: meta,
 		Time: when, Status: "pending", CreatedAt: a.now(),
 	}
 	a.mu.Lock()

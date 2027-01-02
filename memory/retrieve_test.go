@@ -291,7 +291,7 @@ func TestContextFormatAndCap(t *testing.T) {
 	from := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
 	putEdge(t, a, Edge{Subject: ann, Predicate: "works_at", Object: ben, Importance: 0.5, Sources: []string{ep}, ValidFrom: from, ValidTo: &to, InvalidReason: "superseded"})
 	res, _ := a.Search(context.Background(), SearchRequest{Question: "Ann", IncludeHistory: true, Touch: boolPtr(false)})
-	want := "Facts:\n- Ann works at Ben (valid from 2026-01-05, until 2026-02-10)\nEpisodes:\n- [2026-03-01] Ann said hi. New line here."
+	want := "May be outdated:\n- Ann works at Ben (valid from 2026-01-05, until 2026-02-10)\n- [2026-03-01] Ann said hi. New line here."
 	if res.Context != want {
 		t.Fatalf("context =\n%q\nwant\n%q", res.Context, want)
 	}
